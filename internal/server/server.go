@@ -83,7 +83,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 // versionedIndex returns index.html with ?v=<content hash> added to the
-// app.js and app.css links, so a browser holding an older copy of either
+// script and stylesheet links, so a browser holding an older copy of either
 // (from before files were revalidated) still loads the new one.
 func versionedIndex(fsys fs.FS, etags map[string]string) []byte {
 	b, err := fs.ReadFile(fsys, "index.html")
@@ -91,7 +91,7 @@ func versionedIndex(fsys fs.FS, etags map[string]string) []byte {
 		return nil
 	}
 	html := string(b)
-	for _, f := range []string{"app.js", "app.css"} {
+	for _, f := range []string{"app.js", "app.css", "board.js", "board.css"} {
 		if tag, ok := etags[f]; ok {
 			v := strings.Trim(tag, `"`)[:8]
 			html = strings.ReplaceAll(html, `"`+f+`"`, `"`+f+`?v=`+v+`"`)

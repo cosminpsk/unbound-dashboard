@@ -395,7 +395,10 @@ function mapChart(fig, world, data) {
   const max = Math.max(1, ...locs.map((l) => l.domains));
   const share = (n) => Math.sqrt(n / max);
   // Screen sizes in px; converted to map units at the current zoom.
-  const dotPx = (n) => 1.5 + 3 * share(n); // 1.5–4.5 px radius
+  // The smallest place is one board disc (its 1 px dark rim sits outside
+  // the disc's edge), the busiest a little over two.
+  const minPx = BOARD_PITCH * 0.36 + 0.5;
+  const dotPx = (n) => minPx + 2.5 * share(n); // 3–5.5 px radius
   const pts = locs.map((l) => { const [x, y] = project(world, l.lon, l.lat); return { l, x, y, rpx: dotPx(l.domains) }; });
 
   const home = data && data.home;

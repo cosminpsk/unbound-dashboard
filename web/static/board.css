@@ -1,14 +1,11 @@
-/* Flip-dot board: one full-screen canvas of discs, fixed in place. The
-   page itself scrolls (the #track sets its height), and the board shows
-   whichever rows of the dashboard are under it. */
+/* Presentation mode: one full-screen canvas of discs. */
 html { background: #0a0b0d; color-scheme: dark; }
-body { margin: 0; background: #0a0b0d; }
+body { margin: 0; background: #0a0b0d; overflow: hidden; }
 #board {
   position: fixed; left: 0; top: 0;
   display: block; touch-action: pan-y;
 }
 #board.link { cursor: pointer; }
-#track { width: 1px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .sr:focus-within { position: fixed; left: 12px; top: 12px; width: auto; height: auto; clip-path: none; z-index: 2;
   background: #131519; color: #f3f2ee; padding: 8px 12px; border-radius: 10px; font: 15px/1.4 system-ui, sans-serif; }

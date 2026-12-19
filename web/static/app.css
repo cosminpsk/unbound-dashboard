@@ -85,6 +85,17 @@ h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; }
 .top-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .manage { color: var(--muted); font-size: 13px; text-decoration: none; padding: 6px 2px; }
 .manage:hover { color: var(--text); }
+/* Presentation mode: opens the flip-dot board. Its icon is a small square
+   of lit discs. */
+.present {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--text); font-size: 13px; text-decoration: none;
+}
+.present:hover { background: var(--surface-2); }
+.present i {
+  width: 12px; height: 12px;
+  background: radial-gradient(circle, var(--dot-lit) 1.3px, transparent 1.7px) 0 0 / 4px 4px;
+}
 
 /* ------------------------------------------------------------ filters */
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 16px; }

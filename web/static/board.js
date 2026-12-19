@@ -1,8 +1,8 @@
-// Flip-dot board. The whole dashboard is laid out as one tall bitmap of
-// coloured discs (the "document"); the screen is a fixed board of discs
-// showing a window of it. Scrolling the page moves the window a row at a
-// time, and every disc whose colour changes flips over, in a wave from the
-// left. Data refreshes flip only what changed. No dependencies.
+// Flip-dot board: the dashboard's presentation mode. The screen is one board
+// of discs that shows a page at a time and moves on by itself, like a
+// station board: every disc whose colour changes flips over, in a wave from
+// the left. Data refreshes and the clock flip only what changed. No
+// dependencies.
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -94,7 +94,8 @@ const SMALL = { h: 5, g: {
   '>': ['100', '010', '001', '010', '100'], '+': ['000', '010', '111', '010', '000'],
   "'": ['1', '1', '0', '0', '0'], '?': ['110', '001', '010', '000', '010'],
   '!': ['1', '1', '1', '0', '1'], '×': ['000', '101', '010', '101', '000'],
-  '^': ['010', '111', '010', '010', '010'], v: ['010', '010', '010', '111', '010'],
+  '^': ['010', '111', '010', '010', '010'],
+  '←': ['0100', '1000', '1111', '1000', '0100'], '→': ['0010', '0001', '1111', '0001', '0010'], v: ['010', '010', '010', '111', '010'],
   ' ': ['00', '00', '00', '00', '00'],
 } };
 function glyph(font, ch) {
@@ -217,257 +218,290 @@ function landCells(world, w, h) {
 // ------------------------------------------------------------------ state
 const RANGES = ['1h', '24h', '7d', '30d'];
 const state = {
-  range: RANGES.includes(localStorage.getItem('board-range')) ? localStorage.getItem('board-range') : '24h',
+  range: RANGES.includes(localStorage.getItem('range')) ? localStorage.getItem('range') : '24h', // shared with the dashboard
   ov: null, ph: null, map: null, log: null, world: null, updated: null, error: false,
   hover: null, // {chart, i}: a chart column under the pointer
 };
 // Moving dots on the map's arcs: lists of document cells, filled by build().
 let arcPaths = [];
 
-// ------------------------------------------------------------------ layout
-// Builds the whole dashboard as a document `cols` discs wide.
-function build(cols) {
+// ------------------------------------------------------------------ pages
+// Presentation mode: the board shows one page at a time and moves on by
+// itself, like a station board. Each page fills the board exactly.
+const PAGES = [
+  { id: 'overview', title: 'PI-HOLE', secs: 14, needs: 'ph', draw: pageOverview },
+  { id: 'numbers', title: 'KEY NUMBERS', secs: 12, needs: 'ph', draw: pageNumbers },
+  { id: 'map', title: 'WHERE REQUESTS GO', secs: 16, needs: 'map', draw: pageMap },
+  { id: 'blocked', title: 'TOP BLOCKED', secs: 12, needs: 'ph', draw: (d, a) => pageList(d, a, 'blocked') },
+  { id: 'allowed', title: 'TOP ALLOWED', secs: 12, needs: 'ph', draw: (d, a) => pageList(d, a, 'allowed') },
+  { id: 'devices', title: 'DEVICES', secs: 12, needs: 'ph', draw: pageDevices },
+  { id: 'unbound', title: 'UNBOUND', secs: 12, needs: 'ov', draw: pageUnbound },
+  { id: 'requests', title: 'LATEST REQUESTS', secs: 16, needs: 'log', draw: pageRequests },
+];
+function pagesAvailable() {
+  const ph = state.ph && state.ph.available, has = { ph, ov: !!state.ov, map: !!(state.world && state.map), log: !!(state.log && state.log.available && state.log.rows && state.log.rows.length) };
+  const list = PAGES.filter((p) => has[p.needs]);
+  return list.length ? list : [LOADING];
+}
+// Shown until the first data arrives (or while the server can't be reached).
+const LOADING = { id: 'loading', title: '', secs: 3600, draw: (d, { x, y, w, h }) => {
+  const t = state.error ? 'NO DATA' : 'LOADING', s = scaleFor(t, BIG, w, Math.floor(h / 3), 6);
+  d.text(x + Math.floor((w - textWidth(t, BIG, s)) / 2), y + Math.floor((h - 7 * s) / 2), t, state.error ? C.BAD : C.LIT, BIG, s);
+} };
+const show = { page: 0, start: performance.now(), paused: false };
+
+// The frame around every page: title and clock on top, page dots and the
+// countdown to the next page at the bottom. Returns the content area.
+function build(cols, rows) {
   const d = new Doc(cols);
-  const wide = cols >= 150, M = cols >= 120 ? 4 : 2, W = cols - 2 * M;
-  const ph = state.ph && state.ph.available ? state.ph : null;
-  const ov = state.ov;
-  let y = 3;
+  d.rows = rows;
   arcPaths = [];
+  const M = cols >= 120 ? 4 : 2, W = cols - 2 * M;
+  const pages = pagesAvailable(), page = pages[show.page % pages.length];
+  const ov = state.ov, st = ov && ov.status && ov.status.running;
 
-  // ---- header: title, status, range
-  d.text(M, y, 'DNS', C.LIT, BIG, 2);
-  const st = ov && ov.status && ov.status.running;
-  const status = state.error ? 'SERVER NOT REACHABLE' : !ov ? 'CONNECTING' : st ? `RUNNING · UNBOUND ${ov.status.version} · UP ${dur(ov.status.uptimeSec)}` : 'UNBOUND NOT REACHABLE';
-  const sw = textWidth(status, SMALL);
-  if (wide) {
-    d.rect(cols - M - sw - 5, y + 1, 3, 3, state.error || (ov && !st) ? C.BAD : st ? C.GOOD : C.DIM);
-    d.textRight(cols - M, y, status, C.TEXT);
-    d.textRight(cols - M, y + 7, 'PI-HOLE FILTERS · UNBOUND RESOLVES', C.DIM);
-  }
-  y += 14 + 4;
-  if (!wide) {
-    d.rect(M, y + 1, 3, 3, state.error || (ov && !st) ? C.BAD : st ? C.GOOD : C.DIM);
-    d.text(M + 5, y, fit(status, SMALL, W - 5), C.TEXT);
-    y += 9;
-  }
-  // Range: the selected one lit, with a bar under it.
-  let rx = M;
-  for (const r of RANGES) {
-    const label = r.toUpperCase(), w = textWidth(label, BIG);
-    const on = r === state.range;
-    d.text(rx, y, label, on ? C.LIT : C.DIM, BIG);
-    if (on) d.rect(rx, y + 9, w, 1, C.LIT);
-    d.hit(rx - 1, y - 1, w + 2, 12, { click: () => setRange(r), label: `Show ${r}` });
-    rx += w + 6;
-  }
-  if (state.updated) {
-    const u = `UPDATED ${hm.format(state.updated)} · SCROLL`;
-    if (rx + textWidth(u, SMALL) + 4 < cols - M) d.textRight(cols - M, y + 2, u, C.DIM);
-  }
-  y += 16;
+  // ---- top: DNS, the page's title, the clock
+  let y = 3;
+  const tw = d.text(M, y, 'DNS', C.LIT, BIG);
+  d.text(M + tw + 8, y, fit(page.title, BIG, Math.floor(W * 0.55)), C.TEXT, BIG);
+  const clock = hms.format(new Date());
+  d.textRight(cols - M, y, clock, C.LIT, BIG);
+  const status = state.error ? 'SERVER NOT REACHABLE' : !ov ? 'CONNECTING' : st ? `UNBOUND ${ov.status.version} · UP ${dur(ov.status.uptimeSec)} · LAST ${state.range.toUpperCase()}` : 'UNBOUND NOT REACHABLE';
+  const sx = cols - M - textWidth(status, SMALL);
+  d.rect(sx - 5, y + 10, 3, 3, state.error || (ov && !st) ? C.BAD : st ? C.GOOD : C.DIM);
+  d.text(sx, y + 9, status, C.DIM);
+  y += 17;
+  d.rect(M, y, W, 1, C.FAINT);
+  y += 4;
 
-  const heading = (title, sub) => {
-    d.rect(M, y, W, 1, C.FAINT);
-    y += 4;
-    d.text(M, y, title, C.TEXT, BIG);
-    if (sub) d.text(M, y + 10, fit(sub, SMALL, W), C.DIM);
-    y += sub ? 19 : 12;
-  };
+  // ---- bottom: page dots, hints, countdown bar
+  const fy = rows - 12;
+  d.rect(M, fy, W, 1, C.FAINT);
+  let px = M;
+  pages.forEach((p, i) => {
+    const on = i === show.page % pages.length;
+    d.rect(px, fy + 4, 3, 3, on ? C.LIT : C.FAINT);
+    d.hit(px - 1, fy + 3, 5, 5, { click: () => goPage(i), label: p.title });
+    px += 6;
+  });
+  const hint = show.paused ? 'PAUSED · SPACE TO RESUME · ← → PAGES · 1-4 RANGE · F FULL SCREEN · ESC EXIT'
+    : '← → PAGES · SPACE PAUSE · 1-4 RANGE · F FULL SCREEN · ESC EXIT';
+  d.textRight(cols - M, fy + 3, fit(hint, SMALL, cols - 2 * M - (px - M) - 4), C.DIM);
+  const elapsed = (performance.now() - show.start) / 1000;
+  const done = show.paused ? 0 : Math.min(1, elapsed / page.secs);
+  d.rect(M, fy + 9, Math.round(W * done), 1, show.paused ? C.DIM : C.LIT);
 
-  // ---- Pi-hole hero: two big figures, then the columns
-  if (ph) {
-    heading('PI-HOLE', `${full(ph.blocked)} BLOCKED · ${(ph.total / ((ph.to - ph.from) / 60)).toFixed(0)} QUERIES A MINUTE ON AVERAGE`);
-    const scale = cols >= 170 ? 3 : 2;
-    const a = full(ph.total), b = pct(ph.blocked, ph.total);
-    const aw = textWidth(a, BIG, scale), bw = textWidth(b, BIG, scale);
-    const side = aw + 10 + bw <= W;
-    d.text(M, y, a, C.LIT, BIG, scale);
-    d.text(M, y + 7 * scale + 2, 'QUERIES', C.DIM);
-    let by = y, bx = M + aw + 10;
-    if (!side) { by = y + 7 * scale + 10; bx = M; }
-    d.text(bx, by, b, C.ORANGE, BIG, scale);
-    d.text(bx, by + 7 * scale + 2, 'BLOCKED', C.DIM);
-    y = by + 7 * scale + 12;
-    // legend
-    let lx = M;
-    for (const [c, name] of [[C.ORANGE, 'BLOCKED'], [C.BLUE, 'ANSWERED FROM CACHE'], [C.GREEN, 'LOOKED UP']]) {
-      d.rect(lx, y + 1, 3, 3, c);
-      lx += 5 + d.text(lx + 5, y, name, C.DIM) + 5;
-    }
-    y += 9;
-    y = columns(d, y, M, W, ph.series.map((p) => [p.blocked, p.cache, p.forwarded]), [C.ORANGE, C.BLUE, C.GREEN],
-      ph.series.map((p) => p.t), wide ? 26 : 18, 'ph', (i) => {
-        const p = ph.series[i];
-        return `${tickLabel(p.t, state.range)} · ${full(p.blocked + p.cache + p.forwarded)} QUERIES · ${full(p.blocked)} BLOCKED · ${full(p.cache)} CACHE · ${full(p.forwarded)} LOOKED UP`;
-      });
-    // tiles
-    const devs = (ph.devices || []).filter((x) => x.total > 0);
-    y = tiles(d, y, M, W, [
-      ['ANSWERED FROM CACHE', pct(ph.cache + ph.stale, ph.total), `${full(ph.cache + ph.stale)} BY PI-HOLE`],
-      ['DOMAINS ON BLOCKLISTS', compact(ph.listDomains), 'FROM YOUR PI-HOLE LISTS'],
-      ['DEVICES', full(devs.length), devs.length ? `BUSIEST: ${devs[0].name || devs[0].ip}` : 'NONE IN THIS RANGE'],
-    ]);
-  } else {
-    heading('PI-HOLE', state.ph ? `DATA UNAVAILABLE: ${state.ph.error || 'UNKNOWN ERROR'}` : 'LOADING');
+  page.draw(d, { x: M, y, w: W, h: fy - 3 - y });
+  return d;
+}
+
+// Largest scale (1..max) at which str fits in w × h.
+function scaleFor(str, font, w, h, max = 8) {
+  let s = 1;
+  while (s < max && textWidth(str, font, s + 1) <= w && font.h * (s + 1) <= h) s++;
+  return s;
+}
+function legend(d, x, y, items, maxX) {
+  for (let [c, name] of items) {
+    if (x + textWidth(name, SMALL) + 6 > maxX) name = fit(name.split(' (')[0], SMALL, maxX - x - 6);
+    d.rect(x, y + 1, 3, 3, c);
+    x += 5 + d.text(x + 5, y, name, C.DIM) + 7;
   }
+}
 
-  // ---- map
-  const mp = state.map, world = state.world;
-  if (world) {
-    heading('WHERE REQUESTS GO', mp ? `${full(mp.located)} NAMES WITH A KNOWN LOCATION · LINES RUN FROM HOME` : 'LOADING');
-    const listW = wide ? Math.min(80, Math.max(60, Math.floor(W * 0.3))) : 0;
-    const mw = wide ? W - listW - 6 : W, mh = Math.round((mw * world.h) / world.w);
-    const land = landCells(world, mw, mh);
-    for (let j = 0; j < mh; j++) for (let i = 0; i < mw; i++) if (land[j * mw + i]) d.set(M + i, y + j, C.LAND);
-    const k = mw / world.w;
-    const cell = (wx, wy) => [M + Math.floor(wx * k), y + Math.floor(wy * k)];
-    const locs = (mp && mp.locations) || [];
-    const home = mp && mp.home;
-    if (home) {
-      const [hx, hy] = project(world, home.lon, home.lat);
-      locs.filter((l) => l.kind !== 'blocked').slice(0, 40).forEach((l, n) => {
-        const [px, py] = project(world, l.lon, l.lat);
-        const dx = px - hx, dy = py - hy, dist = Math.hypot(dx, dy);
-        if (dist * k < 2) return;
-        let nx = -dy / dist, ny = dx / dist;
-        if (ny > 0) { nx = -nx; ny = -ny; }
-        const bend = Math.min(dist * 0.28, 140), cx = (hx + px) / 2 + nx * bend, cy = (hy + py) / 2 + ny * bend;
-        const steps = Math.ceil(dist * k * 2.5), path = [];
-        for (let s = 0; s <= steps; s++) {
-          const t = s / steps, a = (1 - t) * (1 - t), b = 2 * (1 - t) * t, c = t * t;
-          const [x, yy] = cell(a * hx + b * cx + c * px, a * hy + b * cy + c * py);
-          const last = path[path.length - 1];
-          if (!last || last[0] !== x || last[1] !== yy) path.push([x, yy]);
-        }
-        for (const [x, yy] of path) d.set(x, yy, C.ARC);
-        arcPaths.push({ path, off: n * 0.37 });
-      });
-    }
-    const max = Math.max(1, ...locs.map((l) => l.domains));
-    for (const l of [...locs].reverse()) {
-      const [x, yy] = cell(...project(world, l.lon, l.lat));
-      const c = l.kind === 'blocked' ? C.ORANGE : C.BLUE;
-      const big = l.domains >= max / 4 && mw >= 100;
-      d.rect(x, yy, big ? 2 : 1, big ? 2 : 1, c);
-    }
-    if (home) {
-      const [x, yy] = cell(...project(world, home.lon, home.lat));
-      for (const [i, j] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]]) d.set(x + i, yy + j, C.LIT);
-      d.text(x + 3, yy - 6, 'HOME', C.LIT);
-    }
-    // countries beside (or under) the map
-    const cs = ((mp && mp.countries) || []).slice(0, wide ? 9 : 6);
-    const total = (mp && mp.located) || 1;
-    let ly = wide ? y : y + mh + 3, lx = wide ? M + mw + 6 : M, lw = wide ? listW : W;
-    if (cs.length) {
-      d.text(lx, ly, 'COUNTRIES', C.DIM);
-      ly += 9;
-      const cmax = Math.max(...cs.map((c) => c.domains));
-      for (const c of cs) {
-        const val = `${full(c.domains)}`;
-        const nw = Math.floor(lw * 0.6);
-        d.text(lx, ly, fit(c.name || c.cc, SMALL, nw), C.TEXT);
-        const bx = lx + nw + 2, bwMax = lw - nw - 2 - textWidth('0000', SMALL) - 2;
-        d.rect(bx, ly + 1, Math.max(1, Math.round((c.domains / cmax) * bwMax)), 3, C.BLUE);
-        d.textRight(lx + lw, ly, val, C.DIM);
-        ly += 8;
-      }
-    }
-    // legend
-    y = Math.max(y + mh, wide ? ly : 0) + 3;
-    if (!wide) y = ly + 2;
-    let gx = M;
-    for (let [c, name] of [[C.LIT, home && home.city ? `HOME (${home.city})` : 'HOME'], [C.BLUE, 'ALLOWED'], [C.ORANGE, 'BLOCKED (WHERE IT WOULD HAVE GONE)']]) {
-      if (gx + textWidth(name, SMALL) + 6 > cols - M) name = fit(name.split(' (')[0], SMALL, cols - M - gx - 6);
-      d.rect(gx, y + 1, 3, 3, c);
-      gx += 5 + d.text(gx + 5, y, name, C.DIM) + 6;
-    }
-    y += 12;
-  }
+function pageOverview(d, { x, y, w, h }) {
+  const ph = state.ph;
+  const a = full(ph.total), b = pct(ph.blocked, ph.total);
+  const s = Math.min(scaleFor(a, BIG, Math.floor(w * 0.58), Math.floor(h * 0.3)), scaleFor(b, BIG, Math.floor(w * 0.36), Math.floor(h * 0.3)));
+  d.text(x, y + 2, a, C.LIT, BIG, s);
+  d.text(x, y + 4 + 7 * s, 'QUERIES', C.DIM);
+  const bx = x + w - textWidth(b, BIG, s);
+  d.text(bx, y + 2, b, C.ORANGE, BIG, s);
+  d.text(bx, y + 4 + 7 * s, 'BLOCKED', C.DIM);
+  let cy = y + 7 * s + 14;
+  const sub = `${full(ph.blocked)} BLOCKED · ${(ph.total / ((ph.to - ph.from) / 60)).toFixed(0)} QUERIES A MINUTE ON AVERAGE`;
+  const keys = [[C.ORANGE, 'BLOCKED'], [C.BLUE, 'FROM CACHE'], [C.GREEN, 'LOOKED UP']];
+  const keysW = keys.reduce((a, [, n]) => a + textWidth(n, SMALL) + 12, 0);
+  const subW = d.text(x, cy, fit(sub, SMALL, w), C.TEXT);
+  if (subW + 12 + keysW <= w) legend(d, x + w - keysW + 7, cy, keys, x + w);
+  else { cy += 9; legend(d, x, cy, keys, x + w); }
+  cy += 10;
+  columns(d, cy, x, w, ph.series.map((p) => [p.blocked, p.cache, p.forwarded]), [C.ORANGE, C.BLUE, C.GREEN],
+    ph.series.map((p) => p.t), Math.max(8, y + h - cy - 20), 'ph', (i) => {
+      const p = ph.series[i];
+      return `${tickLabel(p.t, state.range)} · ${full(p.blocked + p.cache + p.forwarded)} QUERIES · ${full(p.blocked)} BLOCKED · ${full(p.cache)} CACHE · ${full(p.forwarded)} LOOKED UP`;
+    });
+}
 
-  // ---- top domains
-  if (ph) {
-    const lists = [
-      ['TOP BLOCKED', (ph.topBlocked || []).map((c) => [c.domain, c.n]), ph.blocked, C.ORANGE],
-      ['TOP ALLOWED', (ph.topAllowed || []).map((c) => [c.domain, c.n]), ph.total - ph.blocked, C.BLUE],
-    ];
-    if (wide) {
-      const half = Math.floor((W - 8) / 2);
-      d.rect(M, y, W, 1, C.FAINT);
-      y += 4;
-      const ys = lists.map((l, i) => bars(d, y, M + i * (half + 8), half, ...l));
-      y = Math.max(...ys);
-    } else {
-      for (const l of lists) { d.rect(M, y, W, 1, C.FAINT); y = bars(d, y + 4, M, W, ...l); }
-    }
-  }
-
-  // ---- devices
-  if (ph && (ph.devices || []).some((x) => x.total > 0)) {
-    heading('DEVICES', 'QUERIES PER DEVICE OVER THE RANGE, AND HOW MANY WERE BLOCKED');
-    const devs = ph.devices.filter((x) => x.total > 0).slice(0, 10);
-    const nameW = Math.min(44, Math.floor(W * 0.3)), valW = 52, sparkW = Math.max(10, W - nameW - valW - 6);
-    for (const x of devs) {
-      d.text(M, y + 2, fit(x.name || x.ip, SMALL, nameW), C.TEXT);
-      // sparkline: columns up to 7 discs tall
-      const s = x.series || [], n = s.length, per = Math.max(1, Math.ceil(n / sparkW));
-      const agg = [];
-      for (let i = 0; i < n; i += per) agg.push(s.slice(i, i + per).reduce((a, b) => a + b, 0));
-      const smax = Math.max(1, ...agg);
-      agg.forEach((v, i) => { const hgt = v ? Math.max(1, Math.round((v / smax) * 7)) : 0; for (let j = 0; j < hgt; j++) d.set(M + nameW + 3 + i, y + 6 - j, C.BLUE); });
-      d.textRight(cols - M, y, full(x.total), C.TEXT);
-      d.textRight(cols - M, y + 7, `${pct(x.blocked, x.total)} BLOCKED`, C.DIM);
-      y += 16;
-    }
-    y += 2;
-  }
-
-  // ---- Unbound
+function pageNumbers(d, { x, y, w, h }) {
+  const ph = state.ph, ov = state.ov;
+  const devs = (ph.devices || []).filter((v) => v.total > 0);
+  const items = [
+    ['ANSWERED FROM CACHE', pct(ph.cache + ph.stale, ph.total), `${full(ph.cache + ph.stale)} BY PI-HOLE`, C.LIT],
+    ['BLOCKED', full(ph.blocked), `${pct(ph.blocked, ph.total)} OF ${full(ph.total)} QUERIES`, C.ORANGE],
+    ['DEVICES', full(devs.length), devs.length ? `BUSIEST: ${devs[0].name || devs[0].ip}` : 'NONE IN THIS RANGE', C.LIT],
+    ['DOMAINS ON BLOCKLISTS', compact(ph.listDomains), 'FROM YOUR PI-HOLE LISTS', C.LIT],
+  ];
   if (ov) {
     const T = ov.totals || {}, q = T['total.num.queries'] || 0;
-    heading('UNBOUND', 'ONLY WHAT PI-HOLE DIDN\'T BLOCK OR HAVE CACHED');
-    const scale = cols >= 170 ? 3 : 2;
-    d.text(M, y, full(q), C.LIT, BIG, scale);
-    d.text(M, y + 7 * scale + 2, 'LOOKUPS', C.DIM);
-    y += 7 * scale + 12;
-    y = columns(d, y, M, W, ov.series.map((p) => [p.queries || 0]), [C.BLUE], ov.series.map((p) => p.t), wide ? 18 : 12, 'ub',
-      (i) => `${tickLabel(ov.series[i].t, state.range)} · ${full(ov.series[i].queries)} QUERIES · ${full(ov.series[i].cacheHits)} CACHE HITS`);
-    const secure = T['num.answer.secure'] || 0, sf = T['num.answer.rcode.SERVFAIL'] || 0;
-    y = tiles(d, y, M, W, [
-      ['CACHE HIT RATE', pct(T['total.num.cachehits'] || 0, q), `${full(T['total.num.cachehits'])} FROM UNBOUND'S CACHE`],
-      ['MEDIAN LOOKUP', ov.medianMs == null ? '–' : ms(ov.medianMs), ov.avgMs == null ? 'NO UNCACHED LOOKUPS YET' : `AVERAGE ${ms(ov.avgMs)}`],
-      ['DNSSEC-VALIDATED', pct(secure, q), `${full(secure)} ANSWERS SIGNED AND CHECKED`],
-      ['COULDN\'T RESOLVE', full(sf), `SERVFAIL · ${pct(sf, q)} OF QUERIES`],
-    ]);
+    items.push(['MEDIAN LOOKUP', ov.medianMs == null ? '–' : ms(ov.medianMs).replace(' ', ''), ov.avgMs == null ? 'NO UNCACHED LOOKUPS YET' : `AVERAGE ${ms(ov.avgMs)}`, C.LIT]);
+    items.push(['DNSSEC-VALIDATED', pct(T['num.answer.secure'] || 0, q), `${full(T['num.answer.secure'])} ANSWERS SIGNED AND CHECKED`, C.GREEN]);
   }
+  const per = w >= 200 ? 3 : 2, lines = Math.ceil(items.length / per);
+  const cw = Math.floor((w - (per - 1) * 8) / per), ch = Math.floor(h / lines);
+  items.forEach(([label, value, note, color], i) => {
+    const tx = x + (i % per) * (cw + 8), ty = y + Math.floor(i / per) * ch + 2;
+    d.text(tx, ty, fit(label, SMALL, cw), C.DIM);
+    const s = scaleFor(value, BIG, cw, ch - 26, 7);
+    d.text(tx, ty + 9, value, color, BIG, s);
+    d.text(tx, ty + 9 + 7 * s + 4, fit(note, SMALL, cw), C.DIM);
+  });
+}
 
-  // ---- latest requests
-  const log = state.log && state.log.available ? state.log.rows || [] : [];
-  if (log.length) {
-    heading('LATEST REQUESTS', 'NEWEST FIRST, FROM PI-HOLE\'S LOG (UP TO A MINUTE BEHIND)');
-    const tW = textWidth('00:00:00', SMALL), devW = wide ? 36 : 0, resW = wide ? 44 : 30;
-    const domX = M + tW + 4 + (devW ? devW + 4 : 0), domW = W - (domX - M) - resW - 4;
-    for (const r of log.slice(0, 20)) {
-      const blocked = r.outcome === 'blocked';
-      d.text(M, y, hms.format(new Date(r.time * 1000)), C.DIM);
-      if (devW) d.text(M + tW + 4, y, fit(r.clientName || r.client, SMALL, devW), C.DIM);
-      d.text(domX, y, fit(r.domain, SMALL, domW), blocked ? C.ORANGE : r.outcome === 'forwarded' ? C.TEXT : C.DIM);
-      const res = blocked ? 'BLOCKED' : r.outcome === 'forwarded' ? 'LOOKED UP' : r.outcome === 'cache' || r.outcome === 'stale' ? 'CACHE' : String(r.outcome || '').toUpperCase();
-      d.textRight(cols - M, y, fit(res, SMALL, resW), blocked ? C.ORANGE : r.outcome === 'forwarded' ? C.GREEN : C.DIM);
-      y += 8;
-    }
-    y += 4;
+function pageMap(d, { x, y, w, h }) {
+  const mp = state.map, world = state.world;
+  const wide = w >= 150, listW = wide ? Math.min(84, Math.max(60, Math.floor(w * 0.26))) : 0;
+  let mw = wide ? w - listW - 8 : w, mh = Math.round((mw * world.h) / world.w);
+  const room = h - 12;
+  if (mh > room) { mh = room; mw = Math.round((mh * world.w) / world.h); }
+  const mx = x + (wide ? 0 : Math.floor((w - mw) / 2));
+  const land = landCells(world, mw, mh);
+  for (let j = 0; j < mh; j++) for (let i = 0; i < mw; i++) if (land[j * mw + i]) d.set(mx + i, y + j, C.LAND);
+  const k = mw / world.w;
+  const cell = (wx, wy) => [mx + Math.floor(wx * k), y + Math.floor(wy * k)];
+  const locs = mp.locations || [], home = mp.home;
+  if (home) {
+    const [hx, hy] = project(world, home.lon, home.lat);
+    locs.filter((l) => l.kind !== 'blocked').slice(0, 40).forEach((l, n) => {
+      const [qx, qy] = project(world, l.lon, l.lat);
+      const dx = qx - hx, dy = qy - hy, dist = Math.hypot(dx, dy);
+      if (dist * k < 2) return;
+      let nx = -dy / dist, ny = dx / dist;
+      if (ny > 0) { nx = -nx; ny = -ny; }
+      const bend = Math.min(dist * 0.28, 140), cx = (hx + qx) / 2 + nx * bend, cy = (hy + qy) / 2 + ny * bend;
+      const steps = Math.ceil(dist * k * 2.5), path = [];
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps, a = (1 - t) * (1 - t), b = 2 * (1 - t) * t, c = t * t;
+        const [px, py] = cell(a * hx + b * cx + c * qx, a * hy + b * cy + c * qy);
+        const last = path[path.length - 1];
+        if (!last || last[0] !== px || last[1] !== py) path.push([px, py]);
+      }
+      for (const [px, py] of path) d.set(px, py, C.ARC);
+      arcPaths.push({ path, off: n * 0.37 });
+    });
   }
+  const max = Math.max(1, ...locs.map((l) => l.domains));
+  for (const l of [...locs].reverse()) {
+    const [px, py] = cell(...project(world, l.lon, l.lat));
+    const big = l.domains >= max / 4 && mw >= 100;
+    d.rect(px, py, big ? 2 : 1, big ? 2 : 1, l.kind === 'blocked' ? C.ORANGE : C.BLUE);
+  }
+  if (home) {
+    const [px, py] = cell(...project(world, home.lon, home.lat));
+    for (const [i, j] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]]) d.set(px + i, py + j, C.LIT);
+    d.text(px + 3, py - 7, 'HOME', C.LIT);
+  }
+  legend(d, x, y + mh + 4, [[C.LIT, home && home.city ? `HOME (${home.city})` : 'HOME'], [C.BLUE, 'ALLOWED'], [C.ORANGE, 'BLOCKED (WHERE IT WOULD HAVE GONE)']], wide ? x + mw : x + w);
+  if (!wide) return;
+  // countries beside the map, as many as fit
+  const lx = x + w - listW;
+  let ly = y;
+  d.text(lx, ly, 'COUNTRIES', C.TEXT, BIG);
+  d.text(lx, ly + 10, fit(`${full(mp.located)} NAMES PLACED`, SMALL, listW), C.DIM);
+  ly += 20;
+  const cs = (mp.countries || []).slice(0, Math.max(1, Math.floor((h - 22) / 9)));
+  const cmax = Math.max(1, ...cs.map((c) => c.domains)), nw = Math.floor(listW * 0.55);
+  for (const c of cs) {
+    d.text(lx, ly, fit(c.name || c.cc, SMALL, nw), C.TEXT);
+    const bwMax = listW - nw - 4 - textWidth('0000', SMALL) - 2;
+    d.rect(lx + nw + 3, ly + 1, Math.max(1, Math.round((c.domains / cmax) * bwMax)), 3, C.BLUE);
+    d.textRight(lx + listW, ly, full(c.domains), C.DIM);
+    ly += 9;
+  }
+}
 
-  // ---- footer
-  d.rect(M, y, W, 1, C.FAINT);
-  y += 5;
-  const cw = d.text(M, y, 'CLASSIC VIEW', C.LIT);
-  d.hit(M - 1, y - 2, cw + 2, 9, { click: () => { location.href = 'classic.html'; }, label: 'Classic view' });
-  d.textRight(cols - M, y, 'KEYS 1-4 CHANGE THE RANGE', C.DIM);
+// A ranked list that fills the page: big type when there's room, like the
+// lines of a departures board.
+function pageList(d, { x, y, w, h }, which) {
+  const ph = state.ph;
+  const blocked = which === 'blocked';
+  const rows = ((blocked ? ph.topBlocked : ph.topAllowed) || []).map((c) => [c.domain, c.n]);
+  const total = blocked ? ph.blocked : ph.total - ph.blocked, color = blocked ? C.ORANGE : C.BLUE;
+  d.text(x, y, blocked ? `MOST OFTEN STOPPED · ${full(ph.blocked)} BLOCKED IN ALL` : `MOST REQUESTED · ${full(total)} ALLOWED IN ALL`, C.DIM);
   y += 10;
-  d.rows = Math.max(d.rows, y);
-  return d;
+  if (!rows.length) { d.text(x, y, 'NOTHING IN THIS RANGE', C.DIM, BIG); return; }
+  const n = Math.min(rows.length, 10);
+  const big = (h - 10) / n >= 11;
+  const font = big ? BIG : SMALL, lh = Math.floor((h - 10) / n);
+  const max = Math.max(...rows.slice(0, n).map((r) => r[1]));
+  const pctW = textWidth('00.0%', font), valW = textWidth('000,000', font) + pctW + 6;
+  const nameW = Math.floor(w * 0.5), barW = w - nameW - valW - 8;
+  rows.slice(0, n).forEach(([name, v], i) => {
+    const ty = y + i * lh;
+    d.text(x, ty, fit(name, font, nameW), C.TEXT, font);
+    d.rect(x + nameW + 4, ty + 1, Math.max(1, Math.round((v / max) * barW)), font.h - 2, color);
+    d.textRight(x + w - pctW - 6, ty, full(v), C.TEXT, font);
+    d.textRight(x + w, ty, pct(v, total), C.DIM, font);
+  });
+}
+
+function pageDevices(d, { x, y, w, h }) {
+  const devs = (state.ph.devices || []).filter((v) => v.total > 0);
+  d.text(x, y, 'QUERIES PER DEVICE OVER THE RANGE, AND HOW MANY WERE BLOCKED', C.DIM);
+  y += 10;
+  const n = Math.min(devs.length, Math.max(1, Math.floor(h / 12)));
+  const lh = Math.min(16, Math.floor((h - 10) / Math.max(1, n)));
+  const nameW = Math.floor(w * 0.3), valW = textWidth('000,000', BIG) + 4, pW = textWidth('100% BLOCKED', SMALL);
+  const sparkX = x + nameW + 4, sparkW = Math.max(10, w - nameW - valW - pW - 16), sh = Math.min(lh - 3, 9);
+  devs.slice(0, n).forEach((v, k) => {
+    const ty = y + k * lh;
+    d.text(x, ty + 1, fit(v.name || v.ip, BIG, nameW), C.TEXT, BIG);
+    const s = v.series || [], per = Math.max(1, Math.ceil(s.length / sparkW)), agg = [];
+    for (let i = 0; i < s.length; i += per) agg.push(s.slice(i, i + per).reduce((a, b) => a + b, 0));
+    const smax = Math.max(1, ...agg);
+    agg.forEach((val, i) => { const hh = val ? Math.max(1, Math.round((val / smax) * sh)) : 0; for (let j = 0; j < hh; j++) d.set(sparkX + i, ty + sh - 1 - j, C.BLUE); });
+    d.textRight(x + w - pW - 6, ty + 1, full(v.total), C.LIT, BIG);
+    d.textRight(x + w, ty + 2, `${pct(v.blocked, v.total)} BLOCKED`, v.blocked / v.total > 0.3 ? C.ORANGE : C.DIM);
+  });
+}
+
+function pageUnbound(d, { x, y, w, h }) {
+  const ov = state.ov, T = ov.totals || {}, q = T['total.num.queries'] || 0;
+  const a = full(q), s = scaleFor(a, BIG, Math.floor(w * 0.5), Math.floor(h * 0.28));
+  d.text(x, y + 2, a, C.LIT, BIG, s);
+  d.text(x, y + 4 + 7 * s, 'LOOKUPS · ONLY WHAT PI-HOLE DIDN\'T BLOCK OR HAVE CACHED', C.DIM);
+  // three small figures beside the big one
+  const sf = T['num.answer.rcode.SERVFAIL'] || 0;
+  const side = [['CACHE HITS', pct(T['total.num.cachehits'] || 0, q)], ['MEDIAN', ov.medianMs == null ? '–' : ms(ov.medianMs).replace(' ', '')], ['SERVFAIL', full(sf)]];
+  const sx = x + Math.floor(w * 0.55), sw = Math.floor((w * 0.45 - 12) / 3);
+  side.forEach(([label, value], i) => {
+    const tx = sx + i * (sw + 6);
+    d.text(tx, y + 2, fit(label, SMALL, sw), C.DIM);
+    d.text(tx, y + 10, value, C.TEXT, BIG, scaleFor(value, BIG, sw, 7 * s - 8, 3));
+  });
+  const cy = y + 7 * s + 16;
+  columns(d, cy, x, w, ov.series.map((p) => [p.queries || 0]), [C.BLUE], ov.series.map((p) => p.t), Math.max(8, y + h - cy - 20), 'ub',
+    (i) => `${tickLabel(ov.series[i].t, state.range)} · ${full(ov.series[i].queries)} QUERIES · ${full(ov.series[i].cacheHits)} CACHE HITS`);
+}
+
+// The request log as a departures board: time, device, name, result.
+function pageRequests(d, { x, y, w, h }) {
+  const log = state.log.rows || [];
+  const font = w >= 200 ? BIG : SMALL, lh = font.h + (font === BIG ? 4 : 3);
+  const tW = textWidth('00:00:00', font), devW = Math.floor(w * 0.22), resW = textWidth('LOOKED UP', font);
+  const domX = x + tW + 6 + devW + 6, domW = x + w - resW - 6 - domX;
+  d.text(x, y, 'TIME', C.DIM); d.text(x + tW + 6, y, 'DEVICE', C.DIM); d.text(domX, y, 'NAME', C.DIM); d.textRight(x + w, y, 'RESULT', C.DIM);
+  y += 9;
+  const n = Math.min(log.length, Math.floor((h - 9) / lh));
+  for (const r of log.slice(0, n)) {
+    const blocked = r.outcome === 'blocked', fwd = r.outcome === 'forwarded';
+    d.text(x, y, hms.format(new Date(r.time * 1000)), C.DIM, font);
+    d.text(x + tW + 6, y, fit(r.clientName || r.client, font, devW), C.DIM, font);
+    d.text(domX, y, fit(r.domain, font, domW), blocked ? C.ORANGE : fwd ? C.LIT : C.TEXT, font);
+    const res = blocked ? 'BLOCKED' : fwd ? 'LOOKED UP' : r.outcome === 'cache' || r.outcome === 'stale' ? 'CACHE' : String(r.outcome || '').toUpperCase();
+    d.textRight(x + w, y, fit(res, font, resW), blocked ? C.ORANGE : fwd ? C.GREEN : C.DIM, font);
+    y += lh;
+  }
 }
 
 // Columns of discs from the bottom up, one stack per interval (several
@@ -519,54 +553,20 @@ function columns(d, y, x, w, parts, colors, times, H, id, info) {
   return y + 10;
 }
 
-// A row of figure tiles: label, big value, note.
-function tiles(d, y, x, w, items) {
-  const per = w >= 150 ? items.length : w >= 90 ? 2 : 1;
-  const tw = Math.floor((w - (per - 1) * 6) / per);
-  for (let i = 0; i < items.length; i += per) {
-    items.slice(i, i + per).forEach(([label, value, note], k) => {
-      const tx = x + k * (tw + 6);
-      d.text(tx, y, fit(label, SMALL, tw), C.DIM);
-      d.text(tx, y + 8, value, C.LIT, BIG, 2);
-      d.text(tx, y + 8 + 16, fit(note, SMALL, tw), C.DIM);
-    });
-    y += 8 + 16 + 10;
-  }
-  return y + 4;
-}
-
-// A ranked list: name, bar of discs, count.
-function bars(d, y, x, w, title, rows, total, color) {
-  d.text(x, y, title, C.TEXT, BIG);
-  y += 12;
-  if (!rows.length) { d.text(x, y, 'NOTHING IN THIS RANGE', C.DIM); return y + 10; }
-  const top = rows.slice(0, 8), max = Math.max(...top.map((r) => r[1]));
-  const pctW = textWidth('00.0%', SMALL), valW = textWidth('000,000', SMALL) + pctW + 4;
-  const nameW = Math.floor(w * 0.45), barW = w - nameW - valW - 6;
-  for (const [name, n] of top) {
-    d.text(x, y, fit(name, SMALL, nameW), C.TEXT);
-    d.rect(x + nameW + 2, y + 1, Math.max(1, Math.round((n / max) * barW)), 3, color);
-    d.textRight(x + w - pctW - 4, y, full(n), C.TEXT);
-    d.textRight(x + w, y, pct(n, total), C.DIM);
-    y += 8;
-  }
-  return y + 6;
-}
-
 // ------------------------------------------------------------------ board
 // The screen: rows × cols discs. shown[] is the colour each disc shows
 // (or is flipping to); flips run in a requestAnimationFrame loop.
 const canvas = $('board'), ctx = canvas.getContext('2d');
 const FLIP_MS = 170;
 let pitch = 8, cols = 0, rows = 0, ox = 0, oy = 0, dpr = 1;
-let doc = null, topRow = 0; // first document row on the board
+let doc = null; const topRow = 0; // pages fill the board; nothing scrolls
 let from, to, t0, lvl, active = [], sprites = [], raf = 0;
 
 function measure() {
   dpr = window.devicePixelRatio || 1;
   const vw = document.documentElement.clientWidth, vh = window.innerHeight;
-  // About 200 discs across a laptop screen; bigger discs on phones.
-  pitch = vw < 600 ? Math.max(4, Math.floor(vw / 92)) : Math.max(5, Math.min(9, Math.round(vw / 240)));
+  // About 290 discs across a laptop screen; bigger discs on phones.
+  pitch = vw < 600 ? Math.max(4, Math.floor(vw / 92)) : Math.max(4, Math.min(8, Math.round(vw / 290)));
   cols = Math.floor(vw / pitch);
   rows = Math.ceil(vh / pitch) + 1;
   ox = Math.floor((vw - cols * pitch) / 2);
@@ -623,7 +623,7 @@ function wanted(i) {
 
 // Flip every screen disc that should change. Discs further right start a
 // little later, so the change sweeps across the board.
-function retarget(instant = false) {
+function retarget(instant = false, wave = 1.1) {
   const now = performance.now();
   const anim = !instant && !reducedMotion.matches;
   for (let i = 0; i < rows * cols; i++) {
@@ -631,7 +631,7 @@ function retarget(instant = false) {
     if (c === to[i]) continue;
     if (!anim) { from[i] = to[i] = c; t0[i] = -1; drawCell(i, c); continue; }
     const col = i % cols;
-    const start = now + col * 1.1 + ((i * 2654435761) % 997) / 997 * 35;
+    const start = now + col * wave + ((i * 2654435761) % 997) / 997 * 35;
     if (t0[i] < 0) { from[i] = to[i]; t0[i] = start; lvl[i] = -1; active.push(i); }
     else if (now - t0[i] > FLIP_MS / 2) { from[i] = to[i]; t0[i] = start; lvl[i] = -1; } // already showing the new side: flip again
     to[i] = c;
@@ -671,26 +671,37 @@ function frame(now) {
   if (active.length) raf = requestAnimationFrame(frame);
 }
 
-// Full rebuild: new document, board flips to it.
-function rebuild(instant) {
-  doc = build(cols);
-  $('track').style.height = `${Math.max(doc.rows * pitch + 8, window.innerHeight)}px`;
-  topRow = Math.max(0, Math.min(Math.floor(window.scrollY / pitch), Math.max(0, doc.rows - rows + 2)));
-  retarget(instant);
+// Rebuild the page and flip whatever changed. A new page sweeps across
+// more slowly than an update.
+function rebuild(instant, wave) {
+  doc = build(cols, Math.floor(measure.vh / pitch));
+  retarget(instant, wave);
   updateText();
-}
-function onScroll() {
-  const t = Math.max(0, Math.min(Math.floor(window.scrollY / pitch), Math.max(0, doc.rows - rows + 2)));
-  if (t === topRow) return;
-  topRow = t;
-  retarget();
 }
 function boot() {
   measure();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   for (let i = 0; i < rows * cols; i++) drawCell(i, 0);
-  rebuild(false); // the first time, everything flips in
+  rebuild(false, 2.2); // the first time, everything flips in
 }
+
+// ---- the page cycle
+function goPage(i) {
+  const n = pagesAvailable().length;
+  show.page = ((i % n) + n) % n;
+  show.start = performance.now();
+  state.hover = null;
+  overlay = new Map();
+  rebuild(false, 2.2);
+}
+setInterval(() => {
+  if (document.hidden || !doc) return;
+  const pages = pagesAvailable(), page = pages[show.page % pages.length];
+  // Paused, or someone is reading a column: the countdown waits.
+  if (show.paused || state.hover) show.start += 500;
+  if (performance.now() - show.start >= page.secs * 1000) goPage(show.page + 1);
+  else rebuild(); // the clock and the countdown bar
+}, 500);
 
 // ---- moving dots on the arcs
 function tickArcs(now) {
@@ -727,25 +738,32 @@ canvas.addEventListener('pointermove', (e) => {
   if (!same(hv, state.hover)) { state.hover = hv; rebuild(); }
 });
 canvas.addEventListener('pointerleave', () => { if (state.hover) { state.hover = null; rebuild(); } });
-canvas.addEventListener('click', (e) => { const h = hitAt(e); if (h && h.click) h.click(); });
+canvas.addEventListener('click', (e) => { const h = hitAt(e); if (h && h.click) h.click(); else goPage(show.page + 1); });
 document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   const i = ['1', '2', '3', '4'].indexOf(e.key);
-  if (i >= 0 && !e.metaKey && !e.ctrlKey && !e.altKey) setRange(RANGES[i]);
+  if (i >= 0) setRange(RANGES[i]);
+  else if (e.key === 'ArrowRight') goPage(show.page + 1);
+  else if (e.key === 'ArrowLeft') goPage(show.page - 1);
+  else if (e.key === ' ') { e.preventDefault(); show.paused = !show.paused; rebuild(); }
+  else if (e.key === 'f' || e.key === 'F') {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen?.().catch(() => {});
+  } else if (e.key === 'Escape' && !document.fullscreenElement) location.href = './';
 });
-window.addEventListener('scroll', onScroll, { passive: true });
 setInterval(() => {
   if (document.documentElement.clientWidth !== measure.vw || window.innerHeight !== measure.vh) window.dispatchEvent(new Event('resize'));
 }, 500);
 let resizeT;
-window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { measure(); for (let i = 0; i < rows * cols; i++) drawCell(i, 0); rebuild(true); }, 150); });
+window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { measure(); for (let i = 0; i < rows * cols; i++) drawCell(i, 0); overlay = new Map(); rebuild(true); }, 150); });
 
 // ------------------------------------------------------------------ data
 function setRange(r) {
   if (r === state.range) return;
   state.range = r;
-  localStorage.setItem('board-range', r);
+  localStorage.setItem('range', r);
   state.hover = null;
-  rebuild();
+  rebuild(false, 2.2);
   load();
 }
 const getJSON = (u) => fetch(u).then((r) => (r.ok ? r.json() : null)).catch(() => null);

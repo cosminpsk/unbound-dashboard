@@ -5,25 +5,280 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0a0b0d">
 <meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="DNS">
 <title>DNS</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="board.css">
-<script src="board.js" defer></script>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
 </head>
 <body>
-<!-- The whole dashboard is drawn on this board of discs. Scrolling the
-     page moves the content through the board. -->
-<canvas id="board" aria-hidden="true"></canvas>
-<div id="track" aria-hidden="true"></div>
-<!-- The same information as text, for screen readers. -->
-<main class="sr" id="text" aria-live="polite">
-  <h1>DNS</h1>
-  <p><a href="classic.html">Classic view</a></p>
-  <div id="text-body">Loading…</div>
+<main class="page">
+  <header class="top">
+    <div class="title">
+      <h1>DNS</h1>
+      <p class="sub">Pi-hole filters, Unbound resolves · read-only</p>
+    </div>
+    <div class="top-right">
+      <a class="manage" id="manage" href="/admin/" rel="noopener noreferrer" hidden>Manage in Pi-hole →</a>
+      <a class="present" href="board.html" title="Show the dashboard on a flip-dot board that cycles through its pages by itself"><i aria-hidden="true"></i>Presentation mode</a>
+      <p class="status" id="status" role="status"><span class="dot" aria-hidden="true"></span><span id="status-text">Connecting…</span></p>
+    </div>
+  </header>
+
+  <div class="filters">
+    <div class="seg" role="radiogroup" aria-label="Time range" id="range">
+      <button role="radio" data-range="1h">1h</button>
+      <button role="radio" data-range="24h">24h</button>
+      <button role="radio" data-range="7d">7d</button>
+      <button role="radio" data-range="30d">30d</button>
+    </div>
+    <p class="updated" id="updated"></p>
+  </div>
+
+  <p class="notice" id="notice" hidden></p>
+
+  <div class="grid" id="content">
+    <section class="card hero span-2" aria-labelledby="h-ph">
+      <div class="card-head">
+        <div>
+          <h2 id="h-ph">Pi-hole</h2>
+          <div class="hero-figs">
+            <p class="fig"><span class="hero-figure" id="ph-value">–</span><span class="fig-label">queries</span></p>
+            <p class="fig"><span class="hero-figure" id="ph-blocked">–</span><span class="fig-label"><i class="sw blocked" aria-hidden="true"></i>blocked</span></p>
+          </div>
+          <p class="hint" id="ph-sub"></p>
+        </div>
+        <button class="ghost" data-table="ph" aria-pressed="false">Table</button>
+      </div>
+      <div class="legend" id="ph-legend"></div>
+      <figure class="chart" id="chart-ph" aria-label="Queries per interval: blocked, answered from cache, looked up"></figure>
+    </section>
+
+    <section class="tiles span-2" aria-label="Pi-hole key numbers" id="ph-tiles"></section>
+
+    <section class="card span-2 map-card" id="map-card" aria-labelledby="h-map">
+      <div class="card-head">
+        <div>
+          <h2 id="h-map">Where requests go</h2>
+          <p class="hint" id="map-hint">Where the servers behind the names your devices asked for are</p>
+        </div>
+        <button class="ghost" data-table="map" aria-pressed="false">Table</button>
+      </div>
+      <div class="card-filters" id="map-filters" hidden>
+        <div class="seg" role="radiogroup" aria-label="Map: which requests" id="map-filter">
+          <button role="radio" data-v="all" aria-checked="true">All</button>
+          <button role="radio" data-v="allowed" aria-checked="false">Allowed</button>
+          <button role="radio" data-v="blocked" aria-checked="false">Blocked</button>
+        </div>
+        <label class="sr" for="map-device">Device</label>
+        <select class="select" id="map-device"><option value="">All devices</option></select>
+      </div>
+      <div class="map-layout">
+        <figure class="chart map" id="chart-map" aria-label="World map of where names resolve"></figure>
+        <div class="map-side">
+          <h3 class="side-title">Countries</h3>
+          <div class="bars" id="countries"></div>
+        </div>
+      </div>
+      <p class="hint map-note">Big services answer from the server closest to you, so most names land near home. Blocked names are placed by looking them up (DNS only: nothing connects to them). Locations come from DB-IP's free database and are approximate, especially for shared networks such as Cloudflare's.</p>
+    </section>
+
+    <section class="card span-2" aria-labelledby="h-log">
+      <div class="card-head">
+        <div>
+          <h2 id="h-log">Requests</h2>
+          <p class="hint" id="log-hint">Newest first, from Pi-hole's log (up to a minute behind)</p>
+        </div>
+      </div>
+      <div class="card-filters">
+        <div class="seg" role="radiogroup" aria-label="Requests: which outcome" id="log-filter">
+          <button role="radio" data-v="" aria-checked="true">All</button>
+          <button role="radio" data-v="allowed" aria-checked="false">Allowed</button>
+          <button role="radio" data-v="blocked" aria-checked="false">Blocked</button>
+        </div>
+        <label class="sr" for="log-device">Device</label>
+        <select class="select" id="log-device"><option value="">All devices</option></select>
+        <label class="sr" for="log-search">Search domains</label>
+        <input class="search" id="log-search" type="search" placeholder="Search domains" spellcheck="false" autocapitalize="off" maxlength="100">
+      </div>
+      <div class="table-wrap"><table class="data log" id="log"></table></div>
+      <button class="ghost more" id="log-more" hidden>Show older</button>
+    </section>
+
+    <section class="card" aria-labelledby="h-top-blocked">
+      <div class="card-head">
+        <div>
+          <h2 id="h-top-blocked">Top blocked domains</h2>
+          <p class="hint">Most often stopped, for the selected range</p>
+        </div>
+      </div>
+      <div class="bars" id="top-blocked"></div>
+    </section>
+
+    <section class="card" aria-labelledby="h-top-allowed">
+      <div class="card-head">
+        <div>
+          <h2 id="h-top-allowed">Top allowed domains</h2>
+          <p class="hint">Most requested, for the selected range</p>
+        </div>
+      </div>
+      <div class="bars" id="top-allowed"></div>
+    </section>
+
+    <section class="card span-2" aria-labelledby="h-devices">
+      <div class="card-head">
+        <div>
+          <h2 id="h-devices">Devices</h2>
+          <p class="hint">Queries per device over the selected range, and how many were blocked</p>
+        </div>
+      </div>
+      <div class="devices" id="devices"></div>
+    </section>
+
+    <section class="card span-2" aria-labelledby="h-lookup">
+      <div class="card-head">
+        <div>
+          <h2 id="h-lookup">Look up a name</h2>
+          <p class="hint">Asks Unbound directly, and checks whether Pi-hole's lists would block it</p>
+        </div>
+      </div>
+      <form class="lookup" id="lookup-form" autocomplete="off">
+        <label class="sr" for="lookup-name">Domain or IP address</label>
+        <input id="lookup-name" name="name" type="text" inputmode="url" placeholder="example.com or 1.1.1.1" spellcheck="false" autocapitalize="off" required>
+        <label class="sr" for="lookup-type">Record type</label>
+        <select id="lookup-type" name="type">
+          <option>A</option><option>AAAA</option><option>HTTPS</option><option>CNAME</option>
+          <option>MX</option><option>TXT</option><option>NS</option><option>SOA</option>
+          <option>CAA</option><option>DS</option><option>DNSKEY</option>
+        </select>
+        <button type="submit" class="primary">Look up</button>
+      </form>
+      <div id="lookup-result" aria-live="polite"></div>
+    </section>
+
+    <section class="card minor" aria-labelledby="h-funnel">
+      <div class="card-head">
+        <div>
+          <h2 id="h-funnel">How queries were answered</h2>
+          <p class="hint">Every query passes Pi-hole first, then Unbound</p>
+        </div>
+      </div>
+      <div class="funnel" id="funnel"></div>
+      <p class="hint funnel-note" id="funnel-note"></p>
+    </section>
+
+    <section class="card minor" aria-labelledby="h-types">
+      <div class="card-head">
+        <div>
+          <h2 id="h-types">Query types</h2>
+          <p class="hint">What devices asked for</p>
+        </div>
+      </div>
+      <div class="bars" id="ph-types"></div>
+    </section>
+
+    <h2 class="section span-2" id="h-unbound">Unbound <span>· the resolver behind Pi-hole · validates DNSSEC</span></h2>
+
+    <section class="card hero minor span-2" aria-labelledby="h-queries">
+      <div class="card-head">
+        <div>
+          <h2 id="h-queries">Sent to Unbound</h2>
+          <p class="hero-figure" id="hero-value">–</p>
+          <p class="hint" id="hero-sub"></p>
+        </div>
+        <button class="ghost" data-table="queries" aria-pressed="false">Table</button>
+      </div>
+      <figure class="chart" id="chart-queries" aria-label="Queries Unbound answered per interval"></figure>
+    </section>
+
+    <section class="tiles minor span-2" aria-label="Unbound key numbers" id="tiles"></section>
+
+    <details class="more-section span-2" id="unbound-more">
+      <summary>
+        <span class="more-title">Resolver details</span>
+        <span class="hint">Lookup times, answers, cache and the name servers Unbound asked</span>
+      </summary>
+      <div class="grid sub">
+      <section class="card" aria-labelledby="h-latency">
+        <div class="card-head">
+          <div>
+            <h2 id="h-latency">Lookup time</h2>
+            <p class="hint">Average time to resolve a name Unbound didn't have cached</p>
+          </div>
+          <button class="ghost" data-table="latency" aria-pressed="false">Table</button>
+        </div>
+        <figure class="chart" id="chart-latency" aria-label="Average lookup time"></figure>
+      </section>
+      <section class="card" aria-labelledby="h-hist">
+        <div class="card-head">
+          <div>
+            <h2 id="h-hist">How long lookups take</h2>
+            <p class="hint">Uncached lookups by time to answer</p>
+          </div>
+          <button class="ghost" data-table="hist" aria-pressed="false">Table</button>
+        </div>
+        <figure class="chart" id="chart-hist" aria-label="Lookup time distribution"></figure>
+      </section>
+      <section class="card" aria-labelledby="h-rcodes">
+        <div class="card-head">
+          <div>
+            <h2 id="h-rcodes">Answers</h2>
+            <p class="hint">Response codes Unbound sent back</p>
+          </div>
+        </div>
+        <div class="bars" id="rcodes"></div>
+      </section>
+      <section class="card" aria-labelledby="h-qtypes">
+        <div class="card-head">
+          <div>
+            <h2 id="h-qtypes">Record types</h2>
+            <p class="hint">What was asked for</p>
+          </div>
+        </div>
+        <div class="bars" id="qtypes"></div>
+      </section>
+      <section class="card" aria-labelledby="h-cache">
+        <div class="card-head">
+          <div>
+            <h2 id="h-cache">Cache</h2>
+            <p class="hint">Memory in use against the configured size · now</p>
+          </div>
+        </div>
+        <div class="meters" id="meters"></div>
+        <dl class="facts" id="cache-facts"></dl>
+      </section>
+      <section class="card" aria-labelledby="h-more">
+        <div class="card-head">
+          <div>
+            <h2 id="h-more">More counters</h2>
+            <p class="hint">For the selected range</p>
+          </div>
+        </div>
+        <dl class="facts" id="more-facts"></dl>
+      </section>
+      <section class="card span-2" aria-labelledby="h-servers">
+        <div class="card-head">
+          <div>
+            <h2 id="h-servers">Name servers</h2>
+            <p class="hint" id="servers-hint">Authoritative servers Unbound has asked recently, slowest first · now</p>
+          </div>
+        </div>
+        <div class="table-wrap"><table class="data" id="servers"></table></div>
+        <button class="ghost more" id="servers-more" hidden>Show all</button>
+      </section>
+      </div>
+    </details>
+  </div>
+
+  <footer class="foot">
+    <p>Read-only. Pi-hole's numbers come from its own query log and blocklists (read-only, up to a minute behind). Unbound's come from <code>unbound-control stats_noreset</code> and its cache, sampled every minute and kept for 30 days.</p>
+    <p><a href="https://db-ip.com" rel="noopener noreferrer">IP Geolocation by DB-IP</a> (CC BY 4.0), looked up on this Pi. Map: Natural Earth.</p>
+  </footer>
 </main>
+<div class="tip" id="tip" role="tooltip" hidden></div>
 </body>
 </html>

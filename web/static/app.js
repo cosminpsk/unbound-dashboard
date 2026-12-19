@@ -528,16 +528,25 @@ function mapChart(fig, world, data) {
   // The board: a fixed grid of discs over the whole map, lit where there's
   // land. The grid stays put while the map moves under it, like a sign.
   let boardRaf = 0;
-  let movePulses = null;
+  let movePulses = null, pulseT = 0, pulsesSet = false;
   const queueBoard = () => {
     if (boardRaf) return;
     boardRaf = requestAnimationFrame(() => {
       boardRaf = 0;
       drawBoard(board, svg, landMask(world), mapView);
       if (movePulses) {
-        // Same mapping as the SVG's viewBox (preserveAspectRatio xMidYMid meet).
-        const cw = svg.clientWidth, ch = svg.clientHeight, v = mapView, k = Math.min(cw / v.w, ch / v.h);
-        movePulses((cw - v.w * k) / 2 - v.x * k, (ch - v.h * k) / 2 - v.y * k, k);
+        // While the map moves the pulses hide; they take their new paths
+        // once it settles, rather than every frame of a drag or a pinch.
+        if (pulsesSet) pulseLayer.classList.add('moving');
+        clearTimeout(pulseT);
+        pulseT = setTimeout(() => {
+          if (!pulseLayer.isConnected) return;
+          // Same mapping as the SVG's viewBox (preserveAspectRatio xMidYMid meet).
+          const cw = svg.clientWidth, ch = svg.clientHeight, v = mapView, k = Math.min(cw / v.w, ch / v.h);
+          movePulses((cw - v.w * k) / 2 - v.x * k, (ch - v.h * k) / 2 - v.y * k, k);
+          pulseLayer.classList.remove('moving');
+          pulsesSet = true;
+        }, pulsesSet ? 150 : 0);
       }
     });
   };

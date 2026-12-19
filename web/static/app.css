@@ -274,6 +274,7 @@ table.data tr:last-child td { border-bottom: 0; }
 .map-legend { flex-wrap: wrap; }
 .map-legend i.home-key { width: 8px; height: 8px; background: var(--text); opacity: 1; box-shadow: 0 0 0 3px rgb(236 236 238 / 0.15); }
 .map-pulses { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.map-pulses.moving { visibility: hidden; }
 .map-pulses i { position: absolute; left: -1.6px; top: -1.6px; width: 3.2px; height: 3.2px; border-radius: 50%; background: #d6e6fd; opacity: 0; will-change: transform, opacity; }
 @media (prefers-reduced-motion: reduce) { .map-pulses { display: none; } }
 

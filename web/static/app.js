@@ -384,6 +384,7 @@ const MAP_FIT_MAX_ZOOM = 6; // the fitted view never zooms in further than this
 const MAP_CLUSTER_PX = 12; // places closer than this on screen are drawn as one group
 
 function mapChart(fig, world, data) {
+  if (stopPulses) stopPulses();
   fig.replaceChildren();
   if (!world) { fig.append(h('p', { class: 'empty', text: 'Loading the map…' })); return; }
   const W = world.w, H = world.h;
@@ -463,9 +464,11 @@ function mapChart(fig, world, data) {
   const fullBtn = h('button', { type: 'button', class: 'map-btn', id: 'map-full-btn',
     'aria-label': isFull ? 'Close full screen' : 'Full screen', title: isFull ? 'Close full screen (Esc)' : 'Full screen' }, icon(isFull ? 'x' : 'expand'));
   fullBtn.addEventListener('click', () => (isFull ? closeMapFull() : openMapFull()));
-  const pulseCanvas = pulses.length ? h('canvas', { class: 'map-pulses', 'aria-hidden': 'true' }) : null;
+  const pulseLayer = pulses.length ? h('div', { class: 'map-pulses', 'aria-hidden': 'true' }) : null;
   const board = h('canvas', { class: 'map-board', 'aria-hidden': 'true' });
-  const wrap = h('div', { class: 'map-wrap' }, board, svg, pulseCanvas,
+  const grille = h('div', { class: 'map-grille', 'aria-hidden': 'true' });
+  board.grille = grille;
+  const wrap = h('div', { class: 'map-wrap' }, board, grille, svg, pulseLayer,
     h('div', { class: 'map-controls' },
       fullBtn,
       btn('+', 'Zoom in', () => zoomBy(2)),
@@ -525,7 +528,19 @@ function mapChart(fig, world, data) {
   // The board: a fixed grid of discs over the whole map, lit where there's
   // land. The grid stays put while the map moves under it, like a sign.
   let boardRaf = 0;
-  const queueBoard = () => { if (!boardRaf) boardRaf = requestAnimationFrame(() => { boardRaf = 0; drawBoard(board, svg, landMask(world), mapView); }); };
+  let movePulses = null;
+  const queueBoard = () => {
+    if (boardRaf) return;
+    boardRaf = requestAnimationFrame(() => {
+      boardRaf = 0;
+      drawBoard(board, svg, landMask(world), mapView);
+      if (movePulses) {
+        // Same mapping as the SVG's viewBox (preserveAspectRatio xMidYMid meet).
+        const cw = svg.clientWidth, ch = svg.clientHeight, v = mapView, k = Math.min(cw / v.w, ch / v.h);
+        movePulses((cw - v.w * k) / 2 - v.x * k, (ch - v.h * k) / 2 - v.y * k, k);
+      }
+    });
+  };
   function applyView() {
     queueBoard();
     const v = mapView;
@@ -855,8 +870,8 @@ function mapChart(fig, world, data) {
     return true;
   };
 
+  if (pulseLayer) movePulses = runPulses(pulseLayer, pulses);
   applyView();
-  if (pulseCanvas) runPulses(pulseCanvas, svg, pulses, () => mapView);
 }
 
 // Land as a bitmap, made once from the outline: 1 where there's land.
@@ -873,92 +888,90 @@ function landMask(world) {
   world.mask = { bits, MW, MH, w: world.w, h: world.h };
   return world.mask;
 }
-const BOARD_PITCH = 7; // px between disc centres on the map
+const BOARD_PITCH = 7; // px between disc centres on the map; app.css's .map-grille matches it
+// The board: one canvas pixel per disc, sea or land colour, blown up by CSS
+// (image-rendering: pixelated) and seen through a plate with a round hole
+// over each pixel (.map-grille). A redraw while the map moves touches ~30 thousand pixels, where a
+// screen-sized canvas of drawn discs moved millions every frame and made
+// panning and zooming lag.
+const boardColor = (css, name, fallback) => {
+  const c = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  c.fillStyle = fallback; c.fillStyle = css.getPropertyValue(name).trim() || fallback;
+  c.fillRect(0, 0, 1, 1);
+  return new Uint32Array(c.getImageData(0, 0, 1, 1).data.buffer)[0];
+};
 function drawBoard(canvas, svg, mask, v) {
   if (!canvas.isConnected) return;
-  const cw = svg.clientWidth, ch = svg.clientHeight, dpr = window.devicePixelRatio || 1;
+  const cw = svg.clientWidth, ch = svg.clientHeight, P = BOARD_PITCH;
   if (!cw || !ch) return;
-  if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
-    canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr);
-    canvas.style.width = cw + 'px'; canvas.style.height = ch + 'px';
+  const cols = Math.ceil(cw / P), rows = Math.ceil(ch / P);
+  const gx = Math.floor((cw - cols * P) / 2), gy = Math.floor((ch - rows * P) / 2); // centre the grid
+  const st = canvas.board || (canvas.board = {});
+  if (canvas.width !== cols || canvas.height !== rows || !st.img) {
+    canvas.width = cols; canvas.height = rows;
+    canvas.style.width = cols * P + 'px'; canvas.style.height = rows * P + 'px';
+    st.img = new ImageData(cols, rows); st.px = new Uint32Array(st.img.data.buffer);
   }
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, cw, ch);
+  canvas.style.transform = `translate(${gx}px,${gy}px)`;
+  if (canvas.grille && st.grid !== `${cols},${rows},${gx},${gy}`) {
+    st.grid = `${cols},${rows},${gx},${gy}`;
+    canvas.grille.style.cssText = `width:${cols * P}px;height:${rows * P}px;transform:translate(${gx}px,${gy}px)`;
+  }
+  if (!st.sea) {
+    const css = getComputedStyle(canvas);
+    st.sea = boardColor(css, '--sea', '#17191d'); st.land = boardColor(css, '--land', '#3a3d45');
+  }
   // Same mapping as the SVG's viewBox (preserveAspectRatio xMidYMid meet).
   const k = Math.min(cw / v.w, ch / v.h);
   const ox = (cw - v.w * k) / 2 - v.x * k, oy = (ch - v.h * k) / 2 - v.y * k;
-  const sx = mask.MW / mask.w, sy = mask.MH / mask.h, P = BOARD_PITCH, r = P * 0.36;
-  const sea = new Path2D(), land = new Path2D();
-  const x0 = ((cw % P) + P) / 2, y0 = ((ch % P) + P) / 2; // centre the grid
-  for (let y = y0; y < ch; y += P) {
-    const iy = Math.floor(((y - oy) / k) * sy);
+  const sx = mask.MW / mask.w, sy = mask.MH / mask.h, px = st.px, { sea, land } = st;
+  for (let r = 0; r < rows; r++) {
+    const iy = Math.floor(((gy + (r + 0.5) * P - oy) / k) * sy);
     const row = iy >= 0 && iy < mask.MH ? iy * mask.MW : -1;
-    for (let x = x0; x < cw; x += P) {
-      const ix = Math.floor(((x - ox) / k) * sx);
-      const on = row >= 0 && ix >= 0 && ix < mask.MW && mask.bits[row + ix];
-      const path = on ? land : sea;
-      path.moveTo(x + r, y);
-      path.arc(x, y, r, 0, Math.PI * 2);
+    for (let c = 0; c < cols; c++) {
+      const ix = Math.floor(((gx + (c + 0.5) * P - ox) / k) * sx);
+      px[r * cols + c] = row >= 0 && ix >= 0 && ix < mask.MW && mask.bits[row + ix] ? land : sea;
     }
   }
-  const css = getComputedStyle(canvas);
-  ctx.fillStyle = css.getPropertyValue('--sea').trim() || '#17191d';
-  ctx.fill(sea);
-  ctx.fillStyle = css.getPropertyValue('--land').trim() || '#3a3d45';
-  ctx.fill(land);
+  canvas.getContext('2d').putImageData(st.img, 0, 0);
 }
 
-// The dots that travel along the arcs. They live on a canvas laid over the
-// SVG: animating them inside the SVG made the browser repaint the whole
-// world outline on every frame, which lagged on laptops. Stops by itself
-// once the map is replaced; pauses while off screen or in a hidden tab.
-function runPulses(canvas, svg, pulses, view) {
-  const ctx = canvas.getContext('2d');
-  let visible = true, raf = 0, cw = 0, ch = 0, dpr = 0;
-  const io = new IntersectionObserver((es) => {
-    visible = es[es.length - 1].isIntersecting;
-    if (visible && !raf) raf = requestAnimationFrame(frame);
+// The dots that travel along the arcs: one tiny element each, moved by a
+// Web Animation of transform and opacity. The browser runs those on the
+// compositor, so no script runs per frame and only the few pixels the dots
+// cover are redrawn. (A canvas over the map, redrawn every frame, made the
+// browser re-composite the whole map 60 times a second and lagged laptops,
+// worst in full screen.) Returns a function that moves the paths to a new
+// view; the animations keep their timing. Pauses while off screen.
+let stopPulses = null;
+function runPulses(layer, pulses) {
+  if (stopPulses) stopPulses();
+  const now = performance.now();
+  const dots = pulses.map((pl) => {
+    const el = h('i');
+    layer.append(el);
+    const anim = el.animate([{ opacity: 0 }, { opacity: 0 }], { duration: pl.dur, iterations: Infinity });
+    anim.currentTime = (now + pl.off) % pl.dur;
+    return { pl, anim };
   });
-  io.observe(canvas);
-  function at(pl, dist) {
-    const { lut } = pl;
-    let j = 1;
-    while (j < lut.length / 3 - 1 && lut[j * 3 + 2] < dist) j++;
-    const l0 = lut[(j - 1) * 3 + 2], l1 = lut[j * 3 + 2], f = l1 > l0 ? (dist - l0) / (l1 - l0) : 0;
-    return [lut[(j - 1) * 3] + (lut[j * 3] - lut[(j - 1) * 3]) * f, lut[(j - 1) * 3 + 1] + (lut[j * 3 + 1] - lut[(j - 1) * 3 + 1]) * f];
-  }
-  function frame(now) {
-    raf = 0;
-    if (!canvas.isConnected) { io.disconnect(); return; }
-    if (!visible) return;
-    const w = svg.clientWidth, hh = svg.clientHeight, r = window.devicePixelRatio || 1;
-    if (w !== cw || hh !== ch || r !== dpr) {
-      cw = w; ch = hh; dpr = r;
-      canvas.width = Math.round(w * r); canvas.height = Math.round(hh * r);
-      canvas.style.width = w + 'px'; canvas.style.height = hh + 'px';
+  const io = new IntersectionObserver((es) => {
+    const on = es[es.length - 1].isIntersecting;
+    for (const d of dots) if (on) d.anim.play(); else d.anim.pause();
+  });
+  io.observe(layer);
+  stopPulses = () => { io.disconnect(); for (const d of dots) d.anim.cancel(); stopPulses = null; };
+  const fade = (t) => (t < 0.15 ? (t / 0.15) * 0.45 : t > 0.75 ? ((1 - t) / 0.25) * 0.45 : 0.45);
+  // ox, oy, k: the map-to-screen mapping of the current view.
+  return (ox, oy, k) => {
+    for (const { pl, anim } of dots) {
+      const { lut, len } = pl, frames = [];
+      for (let j = 0; j < lut.length; j += 3) {
+        const t = len ? Math.min(1, lut[j + 2] / len) : 0; // the table is Float32: keep offsets within 0–1
+        frames.push({ offset: t, opacity: fade(t), transform: `translate(${(ox + lut[j] * k).toFixed(1)}px,${(oy + lut[j + 1] * k).toFixed(1)}px)` });
+      }
+      anim.effect.setKeyframes(frames);
     }
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    // Same mapping as the SVG's viewBox (preserveAspectRatio xMidYMid meet).
-    const v = view(), k = Math.min(cw / v.w, ch / v.h);
-    const ox = (cw - v.w * k) / 2 - v.x * k, oy = (ch - v.h * k) / 2 - v.y * k;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#d6e6fd';
-    for (const pl of pulses) {
-      const t = ((now + pl.off) % pl.dur) / pl.dur;
-      const a = t < 0.15 ? (t / 0.15) * 0.45 : t > 0.75 ? ((1 - t) / 0.25) * 0.45 : 0.45;
-      const [x, y] = at(pl, t * pl.len);
-      const sx = ox + x * k, sy = oy + y * k;
-      if (sx < -2 || sy < -2 || sx > cw + 2 || sy > ch + 2) continue;
-      ctx.globalAlpha = a;
-      ctx.beginPath();
-      ctx.arc(sx, sy, 1.4, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    raf = requestAnimationFrame(frame);
-  }
-  raf = requestAnimationFrame(frame);
+  };
 }
 
 // A pinned tooltip stays with its dot while the page scrolls.

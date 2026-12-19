@@ -1,0 +1,51 @@
+[Unit]
+Description=Unbound dashboard
+After=network-online.target unbound.service tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=unbound-dash
+Group=unbound-dash
+# Membership of the unbound group is what grants access to the control
+# socket (/run/unbound.ctl, root:unbound 0660). The program only sends
+# read-only commands (stats_noreset, status, dump_infra, get_option).
+# Membership of the pihole group lets it read Pi-hole's query log
+# (/etc/pihole/pihole-FTL.db, pihole:pihole 0640). It opens that file
+# read-only (mode=ro, query_only), and ProtectSystem=strict below makes
+# /etc read-only for this service as well.
+SupplementaryGroups=unbound pihole
+ExecStart=/usr/local/bin/unbound-dashboard
+Environment=ADDR=127.0.0.1:8095
+Environment=DB_PATH=/var/lib/unbound-dashboard/dashboard.db
+Environment=UNBOUND_SOCKET=/run/unbound.ctl
+Environment=UNBOUND_ADDR=127.0.0.1:5335
+Environment=PIHOLE_DB=/etc/pihole/pihole-FTL.db
+Environment=PIHOLE_GRAVITY=/etc/pihole/gravity.db
+# Go: return memory to the OS promptly and cap the heap target
+Environment=GOMEMLIMIT=48MiB
+StateDirectory=unbound-dashboard
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=2
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+# The IP location database (~125 MB) is memory-mapped; its pages count here.
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

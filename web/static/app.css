@@ -23,6 +23,10 @@
   --dot-off: #16171b;
   --dot-off-hi: #1c1e23;
   --dot-lit: #ffd23a;
+  /* pulse colours by device (validated for colour blindness against --series on the map) */
+  --device-1: #0aac23;
+  --device-2: #e24d8b;
+  --device-other: #c8cbd2;
   --dot-lit-hi: #fff1a6;
 
   --series: #5b9df5;
@@ -272,6 +276,10 @@ table.data tr:last-child td { border-bottom: 0; }
 .home-label { fill: var(--text); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3; vector-effect: non-scaling-stroke; }
 .bubble { stroke-width: 1; vector-effect: non-scaling-stroke; }
 .map-legend { flex-wrap: wrap; }
+.map-legend .lg-pulses { gap: 10px; }
+.map-legend i.pulse-key { width: 8px; height: 8px; opacity: 1; background: var(--device-other); }
+.map-legend i.pulse-key.slot-1 { background: var(--device-1); }
+.map-legend i.pulse-key.slot-2 { background: var(--device-2); }
 .map-legend i.home-key { width: 8px; height: 8px; background: var(--text); opacity: 1; box-shadow: 0 0 0 3px rgb(236 236 238 / 0.15); }
 .map-pulses { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .map-pulses.moving { visibility: hidden; }

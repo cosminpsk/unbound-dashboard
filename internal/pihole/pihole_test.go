@@ -195,6 +195,14 @@ func TestDomainsByClient(t *testing.T) {
 	if all["ads.example"].Blocked != 2 || all["news.example"].Allowed != 2 || len(all) != 4 {
 		t.Errorf("all = %+v", all)
 	}
+	// Each device's share of a name.
+	ads := all["ads.example"].Clients
+	if len(ads) != 2 || ads["100.1.1.1"].Blocked != 1 || ads["100.2.2.2"].Blocked != 1 {
+		t.Errorf("ads clients = %+v", ads)
+	}
+	if news := all["news.example"].Clients; len(news) != 1 || news["100.1.1.1"].Allowed != 2 {
+		t.Errorf("news clients = %+v", news)
+	}
 	tv, _ := r.Domains(context.Background(), f.now.Add(-time.Hour), "100.2.2.2")
 	if len(tv) != 1 || tv["ads.example"].Blocked != 1 {
 		t.Errorf("tv = %+v", tv)

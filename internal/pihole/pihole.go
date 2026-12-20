@@ -513,31 +513,47 @@ func blockedBy(status int, listID sql.NullInt64, lists map[int64]string) string 
 type DomainUse struct {
 	Allowed int `json:"allowed"`
 	Blocked int `json:"blocked"`
+	// Per device (client address): its allowed and blocked requests.
+	Clients map[string]ClientUse `json:"clients,omitempty"`
+}
+
+type ClientUse struct {
+	Allowed int `json:"allowed"`
+	Blocked int `json:"blocked"`
 }
 
 // Domains counts allowed and blocked requests per name since from,
-// optionally for one client.
+// optionally for one client, with each device's share.
 func (r *Reader) Domains(ctx context.Context, from time.Time, client string) (map[string]DomainUse, error) {
 	db, err := r.db("ftl")
 	if err != nil {
 		return nil, err
 	}
-	q := `SELECT domain, sum(status IN ` + allowedIn + `), sum(status IN ` + blockedIn + `) FROM queries WHERE timestamp >= ?`
+	q := `SELECT domain, client, sum(status IN ` + allowedIn + `), sum(status IN ` + blockedIn + `) FROM queries WHERE timestamp >= ?`
 	args := []any{from.Unix()}
 	if client != "" {
 		q, args = q+" AND client = ?", append(args, client)
 	}
-	rows, err := db.QueryContext(ctx, q+" GROUP BY domain", args...)
+	rows, err := db.QueryContext(ctx, q+" GROUP BY domain, client", args...)
 	if err != nil {
 		return nil, r.fail("ftl", err)
 	}
 	defer rows.Close()
 	out := map[string]DomainUse{}
 	for rows.Next() {
-		var d string
-		var u DomainUse
-		if err := rows.Scan(&d, &u.Allowed, &u.Blocked); err != nil {
+		var d, c string
+		var cu ClientUse
+		if err := rows.Scan(&d, &c, &cu.Allowed, &cu.Blocked); err != nil {
 			return nil, r.fail("ftl", err)
+		}
+		u := out[d]
+		u.Allowed += cu.Allowed
+		u.Blocked += cu.Blocked
+		if cu.Allowed > 0 || cu.Blocked > 0 {
+			if u.Clients == nil {
+				u.Clients = map[string]ClientUse{}
+			}
+			u.Clients[c] = cu
 		}
 		out[d] = u
 	}

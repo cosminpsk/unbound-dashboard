@@ -221,8 +221,8 @@ function createMapGL(canvas, mask) {
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // premultiplied
 
-  // Pulses: each lights the board disc under it and the two behind it.
-  // Brightest light wins where trails cross.
+  // Pulses: each lights the board disc under it and the two behind it, in
+  // its device's colour (pl.rgb). Brightest light wins where trails cross.
   const fade = (t) => (t < 0.12 ? t / 0.12 : t > 0.8 ? (1 - t) / 0.2 : 1);
   function at(pl, dist) {
     const { lut } = pl;
@@ -245,17 +245,18 @@ function createMapGL(canvas, mask) {
         const cx = Math.floor((view.ox + x * view.k - gx) / pitch), cy = Math.floor((view.oy + y * view.k - gy) / pitch);
         if (cx < 0 || cy < 0 || cx * pitch + gx > cw || cy * pitch + gy > ch) continue;
         const key = cy * 4096 + cx, v = head * (j === 0 ? 1 : j === 1 ? 0.5 : 0.22);
-        if (v > (litCells.get(key) || 0)) litCells.set(key, v);
+        const was = litCells.get(key);
+        if (!was || v > was.v) litCells.set(key, { v, c: pl.rgb || PULSE });
       }
     }
     const n = litCells.size;
     if (lit.data.length < n * DISC) lit.data = new Float32Array(Math.max(64, n * 2) * DISC);
     const d = lit.data, r = pitch * 0.36;
     let i = 0;
-    for (const [key, v] of litCells) {
+    for (const [key, { v, c }] of litCells) {
       const cx = key % 4096, cy = (key - cx) / 4096;
       d.set([gx + (cx + 0.5) * pitch, gy + (cy + 0.5) * pitch, r, 0,
-        PULSE[0] * v, PULSE[1] * v, PULSE[2] * v, v, 0, 0, 0, 0, 1], i * DISC);
+        c[0] * v, c[1] * v, c[2] * v, v, 0, 0, 0, 0, 1], i * DISC);
       i++;
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, lit.buf);
@@ -373,7 +374,7 @@ function createMapGL(canvas, mask) {
       marks.n = list.length;
       redraw();
     },
-    // pulses: [{ lut, len, dur, off }] as the 2D map uses them
+    // pulses: [{ lut, len, dur, off, rgb? }] as the 2D map uses them
     setPulses(list) { pulses = list; redraw(); },
     destroy() {
       dead = true;

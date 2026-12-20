@@ -23,6 +23,15 @@ type mapLocation struct {
 	Requests int      `json:"requests"` // Pi-hole requests for those names; 0 without Pi-hole
 	IPs      int      `json:"ips"`
 	Examples []string `json:"examples"` // busiest (or most recently seen) first
+	// Which devices asked for the names here, busiest first (capped);
+	// empty without Pi-hole.
+	Devices []mapLocDevice `json:"devices"`
+}
+
+// mapLocDevice is one device's requests for a location's names.
+type mapLocDevice struct {
+	IP string `json:"ip"`
+	N  int    `json:"n"`
 }
 
 type mapCountry struct {
@@ -62,6 +71,7 @@ type mapResponse struct {
 
 const (
 	maxExamples  = 8
+	maxLocDevs   = 6
 	maxLocations = 500
 	maxNames     = 2000
 )
@@ -71,6 +81,7 @@ type use struct {
 	domain   string
 	kind     string
 	requests int
+	clients  map[string]int // requests of that kind per device; nil without Pi-hole
 	ips      []string
 }
 
@@ -123,6 +134,7 @@ func (s *Server) worldMap(w http.ResponseWriter, r *http.Request) {
 		domains  map[string]bool
 		ips      map[string]bool
 		examples []string
+		clients  map[string]int
 	}
 	locs := map[string]*locAcc{}
 	countries := map[string]*struct {
@@ -155,7 +167,7 @@ func (s *Server) worldMap(w http.ResponseWriter, r *http.Request) {
 			if la == nil {
 				la = &locAcc{
 					loc:     mapLocation{Lat: g.Lat, Lon: g.Lon, City: g.City, Region: g.Region, Country: g.Country, CC: g.CC, Kind: u.kind},
-					domains: map[string]bool{}, ips: map[string]bool{},
+					domains: map[string]bool{}, ips: map[string]bool{}, clients: map[string]int{},
 				}
 				locs[key] = la
 			}
@@ -163,6 +175,9 @@ func (s *Server) worldMap(w http.ResponseWriter, r *http.Request) {
 			if !la.domains[u.domain] {
 				la.domains[u.domain] = true
 				la.loc.Requests += u.requests
+				for c, n := range u.clients {
+					la.clients[c] += n
+				}
 				if len(la.examples) < maxExamples {
 					la.examples = append(la.examples, u.domain)
 				}
@@ -184,6 +199,21 @@ func (s *Server) worldMap(w http.ResponseWriter, r *http.Request) {
 	for _, la := range locs {
 		l := la.loc
 		l.Domains, l.IPs, l.Examples = len(la.domains), len(la.ips), la.examples
+		l.Devices = make([]mapLocDevice, 0, len(la.clients))
+		for ip, n := range la.clients {
+			if n > 0 {
+				l.Devices = append(l.Devices, mapLocDevice{IP: ip, N: n})
+			}
+		}
+		sort.Slice(l.Devices, func(i, j int) bool {
+			if l.Devices[i].N != l.Devices[j].N {
+				return l.Devices[i].N > l.Devices[j].N
+			}
+			return l.Devices[i].IP < l.Devices[j].IP
+		})
+		if len(l.Devices) > maxLocDevs {
+			l.Devices = l.Devices[:maxLocDevs]
+		}
 		out.Locations = append(out.Locations, l)
 	}
 	sort.Slice(out.Locations, func(i, j int) bool {
@@ -240,7 +270,17 @@ func (s *Server) piholeUses(r *http.Request, rangeName string, from time.Time, f
 		if k == "blocked" {
 			n = u.Blocked
 		}
-		uses = append(uses, use{domain: d, kind: k, requests: n})
+		clients := make(map[string]int, len(u.Clients))
+		for c, cu := range u.Clients {
+			cn := cu.Allowed
+			if k == "blocked" {
+				cn = cu.Blocked
+			}
+			if cn > 0 {
+				clients[c] = cn
+			}
+		}
+		uses = append(uses, use{domain: d, kind: k, requests: n, clients: clients})
 		names = append(names, d)
 	}
 	addrs, err := s.Store.AddressesFor(ctx, names)

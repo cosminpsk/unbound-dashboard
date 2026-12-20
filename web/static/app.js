@@ -374,6 +374,31 @@ function examplesText(l, first) {
   return l.domains > 4 ? `${ex} +${full(l.domains - 4)} more` : ex;
 }
 
+// Pulse colours follow the device that sent the traffic: the two busiest
+// devices in the range (Pi-hole's device list, busiest first) get their
+// own colour, every other device shares one. Two is all a map's scattered
+// marks keep apart for every reader (checked for colour blindness against
+// the arcs' blue), so the rest fold into "other". The slot follows the
+// device, not the filter, so a device keeps its colour when it's picked.
+const PULSE_SLOTS = 2;
+function deviceSlot(devices, ip) {
+  const i = (devices || []).findIndex((d) => d.ip === ip);
+  return i >= 0 && i < PULSE_SLOTS ? i + 1 : 0; // 0: other devices
+}
+function deviceColors() {
+  const css = getComputedStyle(document.documentElement);
+  return [css.getPropertyValue('--device-other').trim(), css.getPropertyValue('--device-1').trim(), css.getPropertyValue('--device-2').trim()];
+}
+// The device groups a place's traffic came from, busiest first, as slots.
+function pulseSlots(devices, l) {
+  const out = [];
+  for (const d of l.devices || []) {
+    const sl = deviceSlot(devices, d.ip);
+    if (!out.includes(sl)) out.push(sl);
+  }
+  return out.slice(0, 3);
+}
+
 let mapSeq = 0;
 // The visible part of the map in map units. Until the reader zooms or pans
 // (mapAuto), it is fitted to home and the places on each redraw; after that
@@ -406,6 +431,7 @@ function mapChart(fig, world, data) {
   const home = data && data.home;
   let hx = 0, hy = 0;
   const pulses = []; // traffic running along the arcs (drawn by WebGL, or the 2D fallback)
+  const devColors = deviceColors();
   const arcList = []; // the arcs as curves, for WebGL
   const extent = pts.map((p) => [p.x, p.y]); // what the fitted view must show
   if (home) {
@@ -430,7 +456,10 @@ function mapChart(fig, world, data) {
       arcList.push({ x0: hx, y0: hy, cx, cy, x1: p.x, y1: p.y, alpha });
       if (reducedMotion.matches) return;
       const dur = Math.min(4.5, Math.max(1.4, (d * basePx) / 110));
-      const count = p.l.domains >= max / 2 && max > 1 ? 2 : 1;
+      // One pulse per device group that asked for names here; without
+      // Pi-hole, one plain pulse (two for the busiest places).
+      const slots = pulseSlots(data.devices, p.l);
+      const count = slots.length || (p.l.domains >= max / 2 && max > 1 ? 2 : 1);
       // Arc-length table so the dot moves at an even speed along the curve.
       const N = 24, lut = new Float32Array(N * 3 + 3);
       let len = 0, px = hx, py = hy;
@@ -440,7 +469,11 @@ function mapChart(fig, world, data) {
         len += Math.hypot(x - px, y - py); px = x; py = y;
         lut[j * 3] = x; lut[j * 3 + 1] = y; lut[j * 3 + 2] = len;
       }
-      for (let k = 0; k < count; k++) pulses.push({ lut, len, dur: dur * 1000, off: ((i * 0.37 + k / count) * dur * 1000) });
+      for (let k = 0; k < count; k++) {
+        const color = slots.length ? devColors[slots[k]] : null;
+        pulses.push({ lut, len, dur: dur * 1000, off: ((i * 0.37 + k / count) * dur * 1000), color, slot: slots.length ? slots[k] : -1,
+          rgb: color && typeof mapglColor === 'function' ? mapglColor(color) : null });
+      }
     });
     svg.append(arcs);
     extent.push([hx, hy]);
@@ -507,6 +540,18 @@ function mapChart(fig, world, data) {
     if (pulseLayer) svg.after(pulseLayer);
   }
 
+  // Which colour is which device, for the pulses on screen.
+  function pulseLegend() {
+    const used = [...new Set(pulses.map((pl) => pl.slot).filter((sl) => sl >= 0))].sort((a, b) => (a || 9) - (b || 9));
+    if (!used.length) return null;
+    const name = (sl) => {
+      if (!sl) return 'Other devices';
+      const dv = data.devices[sl - 1];
+      return dv.name || dv.ip;
+    };
+    return h('span', { class: 'lg-pulses' }, 'Traffic from:',
+      ...used.map((sl) => h('span', {}, h('i', { class: `pulse-key slot-${sl}` }), name(sl))));
+  }
   if (!locs.length) {
     fig.append(h('p', { class: 'empty', text: data && !data.geoReady ? 'Downloading the location database…' : 'No names in this range yet.' }));
   } else {
@@ -518,6 +563,7 @@ function mapChart(fig, world, data) {
       home ? h('span', {}, h('i', { class: 'home-key' }), home.city ? `Home (${home.city})` : 'Home') : null,
       anyAllowed && anyBlocked ? h('span', {}, h('i', { class: 'kind-key' }), 'Allowed') : null,
       anyBlocked ? h('span', {}, h('i', { class: 'kind-key blocked' }), 'Blocked: where it would have gone') : null,
+      pulseLegend(),
       h('span', { class: 'lg-size' }, 'Names per place:', key(1), mid > 1 && mid < max ? key(mid) : null, max > 1 ? key(max) : null),
       grouped ? h('span', { class: 'lg-group' }, h('b', { class: 'cluster-key', text: '3' }), 'Places close together; zoom in to separate') : null,
       h('span', { class: 'map-howto', text: isFull ? (matchMedia('(pointer: fine)').matches ? 'Scroll to zoom · drag to move · click a dot' : 'Pinch to zoom · drag to move · tap a dot') : 'Pinch or use + − to zoom · drag to move · tap a dot' })));
@@ -1042,7 +1088,7 @@ function runPulses(layer, pulses) {
   if (stopPulses) stopPulses();
   const now = performance.now();
   const dots = pulses.map((pl) => {
-    const el = h('i');
+    const el = h('i', pl.color ? { style: `background:${pl.color}` } : {});
     layer.append(el);
     const anim = el.animate([{ opacity: 0 }, { opacity: 0 }], { duration: pl.dur, iterations: Infinity });
     anim.currentTime = (now + pl.off) % pl.dur;

@@ -3,9 +3,9 @@
 // request sends a pulse, in its device's colour. Drag to turn, scroll or pinch to
 // zoom, hover or tap a place for its details.
 import {
-  WebGLRenderer, Scene, PerspectiveCamera, Group, Mesh, Points, LineSegments, SphereGeometry, BufferGeometry,
+  WebGLRenderer, Scene, PerspectiveCamera, Group, Mesh, Points, SphereGeometry, BufferGeometry,
   Float32BufferAttribute, BufferAttribute, ShaderMaterial, MeshBasicMaterial, Color, Vector3, AdditiveBlending,
-  BackSide, OrbitControls,
+  BackSide, DoubleSide, OrbitControls,
 } from './vendor/three.min.js';
 
 const $ = (id) => document.getElementById(id);
@@ -227,11 +227,31 @@ const marksMat = new ShaderMaterial({
 let marks = null, flashAttr = null;
 
 // Arcs: great circles from home, lifted off the ground in the middle.
+// Each is a ribbon facing the screen, ARC_GLOW px either side of the
+// line: a thin bright core with a soft glow fading out to its edges.
+const ARC_GLOW = 9;
+const arcUniforms = { uColor: { value: COLORS.allowed }, uRes: { value: [1, 1] }, uDpr: markUniforms.uDpr, uWidth: { value: ARC_GLOW } };
 const arcMat = new ShaderMaterial({
-  transparent: true, depthWrite: false, blending: AdditiveBlending,
-  uniforms: { uColor: { value: COLORS.allowed } },
-  vertexShader: `attribute float aAlpha; varying float vAlpha; void main() { vAlpha = aAlpha; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
-  fragmentShader: `uniform vec3 uColor; varying float vAlpha; void main() { gl_FragColor = vec4(uColor * vAlpha, 1.0); }`,
+  transparent: true, depthWrite: false, blending: AdditiveBlending, side: DoubleSide, uniforms: arcUniforms,
+  vertexShader: `attribute vec3 aPrev; attribute vec3 aNext; attribute float aSide; attribute float aAlpha;
+    uniform vec2 uRes; uniform float uDpr, uWidth; varying float vAlpha; varying float vSide;
+    vec2 screen(vec4 c) { return c.xy / c.w * uRes * 0.5; }
+    void main() {
+      mat4 m = projectionMatrix * modelViewMatrix;
+      vec4 c = m * vec4(position, 1.0);
+      vec2 d = screen(m * vec4(aNext, 1.0)) - screen(m * vec4(aPrev, 1.0));
+      d = length(d) > 1e-4 ? normalize(d) : vec2(1.0, 0.0);
+      c.xy += vec2(-d.y, d.x) * aSide * uWidth * uDpr / (uRes * 0.5) * c.w;
+      vAlpha = aAlpha; vSide = aSide;
+      gl_Position = c;
+    }`,
+  fragmentShader: `uniform vec3 uColor; uniform float uDpr, uWidth; varying float vAlpha; varying float vSide;
+    void main() {
+      float px = abs(vSide) * uWidth * uDpr;          // device pixels from the line's centre
+      float core = 1.0 - smoothstep(0.5 * uDpr, 1.3 * uDpr, px);
+      float glow = exp(-px * px / (12.0 * uDpr * uDpr)) * 0.5 + (1.0 - abs(vSide)) * (1.0 - abs(vSide)) * 0.16;
+      gl_FragColor = vec4(uColor * vAlpha * (core * 0.9 + glow), 1.0);
+    }`,
 });
 let arcs = null;
 
@@ -343,22 +363,32 @@ function buildData(data) {
     const from = homeDir;
     const targets = cells.filter((c) => c.allowed > 0).sort((a, b) => b.allowed - a.allowed).slice(0, 60);
     const max = Math.max(1, ...targets.map((c) => c.allowed));
-    const linePos = [], lineAlpha = [];
+    const pos = [], prev = [], next = [], side = [], alphaA = [], index = [];
     targets.forEach((c, i) => {
       const to = c.v.clone().normalize();
       if (from.angleTo(to) < 0.002) return; // home's own dot
       const { pts, angle } = arcPath(from, to);
       const alpha = 0.18 + 0.5 * Math.sqrt(c.allowed / max);
-      for (let j = 0; j < pts.length - 1; j++) {
-        linePos.push(pts[j].x, pts[j].y, pts[j].z, pts[j + 1].x, pts[j + 1].y, pts[j + 1].z);
-        const e = (k) => alpha * Math.min(1, Math.min(k, ARC_SEGS - k) / 6 + 0.35); // softer at the ends
-        lineAlpha.push(e(j), e(j + 1));
-      }
+      const base = pos.length / 3;
+      pts.forEach((pt, j) => {
+        const a = pts[Math.max(0, j - 1)], b = pts[Math.min(pts.length - 1, j + 1)];
+        const e = alpha * Math.min(1, Math.min(j, ARC_SEGS - j) / 6 + 0.35); // softer at the ends
+        for (const sd of [-1, 1]) {
+          pos.push(pt.x, pt.y, pt.z); prev.push(a.x, a.y, a.z); next.push(b.x, b.y, b.z);
+          side.push(sd); alphaA.push(e);
+        }
+        if (j) { const k = base + (j - 1) * 2; index.push(k, k + 1, k + 2, k + 1, k + 3, k + 2); }
+      });
     });
     const ag = new BufferGeometry();
-    ag.setAttribute('position', new Float32BufferAttribute(linePos, 3));
-    ag.setAttribute('aAlpha', new Float32BufferAttribute(lineAlpha, 1));
-    arcs = new LineSegments(ag, arcMat);
+    ag.setAttribute('position', new Float32BufferAttribute(pos, 3));
+    ag.setAttribute('aPrev', new Float32BufferAttribute(prev, 3));
+    ag.setAttribute('aNext', new Float32BufferAttribute(next, 3));
+    ag.setAttribute('aSide', new Float32BufferAttribute(side, 1));
+    ag.setAttribute('aAlpha', new Float32BufferAttribute(alphaA, 1));
+    ag.setIndex(index);
+    arcs = new Mesh(ag, arcMat);
+    arcs.frustumCulled = false;
     arcs.renderOrder = 1;
     globe.add(arcs);
 
@@ -483,6 +513,7 @@ function resize() {
   camera.updateProjectionMatrix();
   dotUniforms.uScale.value = (h * dpr) / (2 * Math.tan((camera.fov * Math.PI) / 360));
   markUniforms.uDpr.value = dpr;
+  arcUniforms.uRes.value = [w * dpr, h * dpr];
   wake();
 }
 window.addEventListener('resize', resize);

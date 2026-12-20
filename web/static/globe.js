@@ -75,15 +75,23 @@ function landTest(world) {
 
 // ------------------------------------------------------------ scene
 const canvas = $('globe');
+// Pixel ratio: at most 1.5 (the dots and lines are smoothed in their
+// shaders, so more buys little), and lowered further while frames run slow.
+const MAX_DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+let dprScale = 1;
 let renderer;
 try {
-  renderer = new WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
+  // Refuse software WebGL: drawing the globe on the CPU would stall the
+  // whole machine. localStorage.mapGL = 'force' allows it anyway.
+  renderer = new WebGLRenderer({
+    canvas, alpha: false, antialias: MAX_DPR < 1.25,
+    failIfMajorPerformanceCaveat: localStorage.getItem('mapGL') !== 'force',
+  });
 } catch (e) {
-  console.warn('globe: no WebGL', e);
+  console.warn('globe: no fast WebGL', e);
   $('fallback').hidden = false;
   throw e;
 }
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setClearColor(0x0a0b0d, 1);
 const scene = new Scene();
 const camera = new PerspectiveCamera(40, 1, 0.1, 50);
@@ -129,6 +137,7 @@ const dotsMat = new ShaderMaterial({
       vec3 n = normalize(normalMatrix * position);
       vFacing = dot(n, normalize(-mv.xyz));
       vLand = aLand;
+      if (vFacing < 0.0) { gl_PointSize = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; } // far side: no fragments
       gl_PointSize = uSize * uScale / -mv.z;
       gl_Position = projectionMatrix * mv;
     }`,
@@ -176,12 +185,12 @@ const marksMat = new ShaderMaterial({
       vFacing = dot(normalize(normalMatrix * position), normalize(-mv.xyz));
       vColor = aColor; vRing = aRing; vFlash = aFlash;
       vSize = aSize * (1.0 + aRing * 2.6 + aFlash * 1.5) * uDpr;
+      if (vFacing < 0.05) { gl_PointSize = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
       gl_PointSize = vSize;
       gl_Position = projectionMatrix * mv;
     }`,
   fragmentShader: `uniform float uTime; varying vec3 vColor; varying float vRing; varying float vFacing; varying float vFlash; varying float vSize;
     void main() {
-      if (vFacing < 0.05) discard;
       vec2 p = gl_PointCoord * 2.0 - 1.0;
       float d = length(p);
       float aa = 2.0 / vSize;
@@ -346,11 +355,10 @@ function stepPulses(now) {
     for (let k = 0; k < TRAIL; k++) {
       const tk = Math.max(0, t - k * 0.012);
       const x = tk * ARC_SEGS, j = Math.min(ARC_SEGS - 1, Math.floor(x)), f = x - j;
-      tmp.copy(pl.pts[j]).lerp(pl.pts[j + 1], f);
-      // Fade in leaving home, out on arrival.
-      const vis = Math.min(1, t / 0.06, (1 - t) / 0.06);
-      if (vis < 0.05) tmp.set(0, 0, 0);
-      pos.set([tmp.x, tmp.y, tmp.z], (i * TRAIL + k) * 3);
+      const a = pl.pts[j], b = pl.pts[j + 1], o = (i * TRAIL + k) * 3;
+      // Hidden inside the globe just as it leaves home and lands.
+      if (t < 0.003 || t > 0.997) { pos[o] = pos[o + 1] = pos[o + 2] = 0; continue; }
+      pos[o] = a.x + (b.x - a.x) * f; pos[o + 1] = a.y + (b.y - a.y) * f; pos[o + 2] = a.z + (b.z - a.z) * f;
     }
   });
   pulsePoints.geometry.attributes.position.needsUpdate = true;
@@ -359,7 +367,7 @@ function stepPulses(now) {
 
 // ------------------------------------------------------------ view
 function resize() {
-  const w = window.innerWidth, h = window.innerHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = window.innerWidth, h = window.innerHeight, dpr = MAX_DPR * dprScale;
   renderer.setPixelRatio(dpr);
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
@@ -602,7 +610,25 @@ function frame(now) {
   if (pinned && changed) { tmp.copy(pinned.v).project(camera); showTip(pinned, ((tmp.x + 1) / 2) * window.innerWidth, ((1 - tmp.y) / 2) * window.innerHeight); }
   renderer.render(scene, camera);
   const ripple = !reducedMotion.matches && state.data && state.data.home; // home's ripple keeps going
-  if (moving || controls.autoRotate || changed || ripple) raf = requestAnimationFrame(frame);
+  // wake() may already have queued the next frame (OrbitControls fires
+  // 'change' inside update()); never queue a second one.
+  if ((moving || controls.autoRotate || changed || ripple) && !raf) raf = requestAnimationFrame(frame);
+  adapt(now);
+}
+
+// Slow frames: drop the resolution a step (down to 60%), at most once
+// every two seconds; the reader's machine decides, not a guess.
+let lastFrame = 0, slow = 0, lastAdapt = 0;
+function adapt(now) {
+  const dt = lastFrame ? now - lastFrame : 0;
+  lastFrame = raf ? now : 0; // a gap after sleeping is not a slow frame
+  if (!dt || dt > 250) return;
+  slow = slow * 0.9 + (dt > 24 ? 1 : 0) * 0.1;
+  if (slow > 0.5 && dprScale > 0.6 && now - lastAdapt > 2000) {
+    dprScale = Math.max(0.6, dprScale - 0.15);
+    lastAdapt = now; slow = 0;
+    resize();
+  }
 }
 
 resize();

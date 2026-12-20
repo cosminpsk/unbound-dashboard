@@ -389,15 +389,6 @@ function deviceColors() {
   const css = getComputedStyle(document.documentElement);
   return [css.getPropertyValue('--device-other').trim(), css.getPropertyValue('--device-1').trim(), css.getPropertyValue('--device-2').trim()];
 }
-// The device groups a place's traffic came from, busiest first, as slots.
-function pulseSlots(devices, l) {
-  const out = [];
-  for (const d of l.devices || []) {
-    const sl = deviceSlot(devices, d.ip);
-    if (!out.includes(sl)) out.push(sl);
-  }
-  return out.slice(0, 3);
-}
 
 let mapSeq = 0;
 // The visible part of the map in map units. Until the reader zooms or pans
@@ -409,8 +400,10 @@ const MAP_FIT_MAX_ZOOM = 6; // the fitted view never zooms in further than this
 const MAP_CLUSTER_PX = 12; // places closer than this on screen are drawn as one group
 
 let activeMapGL = null, mapGLLosses = 0; // after three lost contexts, stay with the 2D map
+let mapLive = null; // the map on screen takes live requests through this
 function mapChart(fig, world, data) {
   if (stopPulses) stopPulses();
+  mapLive = null;
   if (activeMapGL) { activeMapGL.destroy(); activeMapGL = null; }
   fig.replaceChildren();
   if (!world) { fig.append(h('p', { class: 'empty', text: 'Loading the map…' })); return; }
@@ -430,14 +423,14 @@ function mapChart(fig, world, data) {
 
   const home = data && data.home;
   let hx = 0, hy = 0;
-  const pulses = []; // traffic running along the arcs (drawn by WebGL, or the 2D fallback)
+  const pulses = []; // requests in flight, live (drawn by WebGL, or the 2D fallback)
   const devColors = deviceColors();
+  const basePx = Math.max(280, fig.clientWidth) / W; // for pulse timing at full view
   const arcList = []; // the arcs as curves, for WebGL
   const extent = pts.map((p) => [p.x, p.y]); // what the fitted view must show
   if (home) {
     [hx, hy] = project(world, home.lon, home.lat);
     const arcs = s('g', { class: 'arcs', 'aria-hidden': 'true' });
-    const basePx = Math.max(280, fig.clientWidth) / W; // for arc timing at full view
     // Lines only for traffic that happened: blocked names never left home.
     pts.filter((p) => p.l.kind !== 'blocked').slice(0, 40).forEach((p, i) => {
       const dx = p.x - hx, dy = p.y - hy, d = Math.hypot(dx, dy);
@@ -454,26 +447,6 @@ function mapChart(fig, world, data) {
         'stroke-opacity': alpha.toFixed(2),
       }));
       arcList.push({ x0: hx, y0: hy, cx, cy, x1: p.x, y1: p.y, alpha });
-      if (reducedMotion.matches) return;
-      const dur = Math.min(4.5, Math.max(1.4, (d * basePx) / 110));
-      // One pulse per device group that asked for names here; without
-      // Pi-hole, one plain pulse (two for the busiest places).
-      const slots = pulseSlots(data.devices, p.l);
-      const count = slots.length || (p.l.domains >= max / 2 && max > 1 ? 2 : 1);
-      // Arc-length table so the dot moves at an even speed along the curve.
-      const N = 24, lut = new Float32Array(N * 3 + 3);
-      let len = 0, px = hx, py = hy;
-      for (let j = 0; j <= N; j++) {
-        const t = j / N, a = (1 - t) * (1 - t), b = 2 * (1 - t) * t, c = t * t;
-        const x = a * hx + b * cx + c * p.x, y = a * hy + b * cy + c * p.y;
-        len += Math.hypot(x - px, y - py); px = x; py = y;
-        lut[j * 3] = x; lut[j * 3 + 1] = y; lut[j * 3 + 2] = len;
-      }
-      for (let k = 0; k < count; k++) {
-        const color = slots.length ? devColors[slots[k]] : null;
-        pulses.push({ lut, len, dur: dur * 1000, off: ((i * 0.37 + k / count) * dur * 1000), color, slot: slots.length ? slots[k] : -1,
-          rgb: color && typeof mapglColor === 'function' ? mapglColor(color) : null });
-      }
     });
     svg.append(arcs);
     extent.push([hx, hy]);
@@ -541,21 +514,22 @@ function mapChart(fig, world, data) {
   } else {
     board = h('canvas', { class: 'map-board', 'aria-hidden': 'true' });
     board.grille = h('div', { class: 'map-grille', 'aria-hidden': 'true' });
-    pulseLayer = pulses.length ? h('div', { class: 'map-pulses', 'aria-hidden': 'true' }) : null;
+    pulseLayer = data && data.pihole ? h('div', { class: 'map-pulses', 'aria-hidden': 'true' }) : null;
     glCanvas.replaceWith(board, board.grille);
     if (pulseLayer) svg.after(pulseLayer);
   }
 
-  // Which colour is which device, for the pulses on screen.
+  // Which colour is which device, for the pulses.
   function pulseLegend() {
-    const used = [...new Set(pulses.map((pl) => pl.slot).filter((sl) => sl >= 0))].sort((a, b) => (a || 9) - (b || 9));
-    if (!used.length) return null;
+    const devs = (data && data.pihole && data.devices) || [];
+    if (!devs.length) return null;
+    const used = [1, 2, 0].filter((sl) => (sl ? sl <= devs.length : devs.length > 2));
     const name = (sl) => {
       if (!sl) return 'Other devices';
       const dv = data.devices[sl - 1];
       return dv.name || dv.ip;
     };
-    return h('span', { class: 'lg-pulses' }, 'Traffic from:',
+    return h('span', { class: 'lg-pulses', title: `Each request sends a pulse as Pi-hole logs it, about ${Math.round(mapFollow.lag / 1000)} s after it happens` }, 'Live requests from:',
       ...used.map((sl) => h('span', {}, h('i', { class: `pulse-key slot-${sl}` }), name(sl))));
   }
   if (!locs.length) {
@@ -705,7 +679,7 @@ function mapChart(fig, world, data) {
   function updateMarks() {
     marksDirty = false;
     const list = [];
-    const add = (el, x, y, r) => {
+    const add = (el, x, y, r, exact) => {
       // A dot's look depends only on its classes and its group's, so each
       // combination is read from the stylesheet once.
       const key = el.getAttribute('class') + '|' + (el.parentNode.getAttribute('class') || '');
@@ -718,11 +692,12 @@ function mapChart(fig, world, data) {
         st = { fill, rim, w: rim ? parseFloat(cs.strokeWidth) || 0 : 0 };
         markStyles.set(key, st);
       }
-      list.push({ x, y, r, ...st });
+      list.push({ x, y, r, exact, ...st });
     };
     for (const p of bySize) if (!p.el.classList.contains('clustered')) add(p.el, p.x, p.y, p.rpx);
-    for (const c of clusterTargets) { add(c.ring, c.x, c.y, c.rpx + 2.5); add(c.dot, c.x, c.y, c.rpx); }
-    if (homeEls) { add(homeEls.halo, hx, hy, 5.5); add(homeEls.dot, hx, hy, 2.5); }
+    // Groups and home have labels in the SVG above: they stay exactly put.
+    for (const c of clusterTargets) { add(c.ring, c.x, c.y, c.rpx + 2.5, true); add(c.dot, c.x, c.y, c.rpx, true); }
+    if (homeEls) { add(homeEls.halo, hx, hy, 5.5, true); add(homeEls.dot, hx, hy, 2.5, true); }
     mgl.setMarks(list);
   }
   function setView(v) {
@@ -1016,7 +991,47 @@ function mapChart(fig, world, data) {
     return true;
   };
 
-  if (pulseLayer) movePulses = runPulses(pulseLayer, pulses);
+  // Live requests: each one sends a pulse from home along the same curve
+  // as the arcs, in its device's colour; the place it lands on flashes.
+  // A blocked request flashes orange where it would have gone.
+  const live2D = pulseLayer ? runPulses(pulseLayer) : null;
+  if (live2D) movePulses = live2D.move;
+  const namesAt = new Map(((data && data.names) || []).map((n) => [n.domain, n]));
+  const blockedColor = getComputedStyle(document.documentElement).getPropertyValue('--blocked').trim();
+  const recent = new Map(); // place and device → when its last pulse left
+  function pulsePath(x, y) {
+    const dx = x - hx, dy = y - hy, d = Math.hypot(dx, dy);
+    let nx = -dy / d, ny = dx / d;
+    if (ny > 0) { nx = -nx; ny = -ny; } // bow to the north, like the arcs
+    const bend = Math.min(d * 0.28, 140);
+    const cx = (hx + x) / 2 + nx * bend, cy = (hy + y) / 2 + ny * bend;
+    // Arc-length table so the pulse moves at an even speed along the curve.
+    const N = 24, lut = new Float32Array(N * 3 + 3);
+    let len = 0, px = hx, py = hy;
+    for (let j = 0; j <= N; j++) {
+      const t = j / N, a = (1 - t) * (1 - t), b = 2 * (1 - t) * t, c = t * t;
+      const qx = a * hx + b * cx + c * x, qy = a * hy + b * cy + c * y;
+      len += Math.hypot(qx - px, qy - py); px = qx; py = qy;
+      lut[j * 3] = qx; lut[j * 3 + 1] = qy; lut[j * 3 + 2] = len;
+    }
+    return { lut, len, dur: Math.min(4.5, Math.max(1.4, (d * basePx) / 110)) * 1000 };
+  }
+  if (data && data.pihole) mapLive = (ev) => {
+    const n = namesAt.get(ev.domain);
+    if (!n || (mgl && pulses.length >= 150)) return; // not placed, or too busy to show
+    const [x, y] = project(world, n.lon, n.lat);
+    const slot = deviceSlot(data.devices, ev.client);
+    const now = performance.now(), rk = `${Math.round(x)},${Math.round(y)},${ev.blocked ? 'b' : slot}`;
+    if (now - (recent.get(rk) || -1e9) < 300) return; // a burst to one place: one pulse
+    recent.set(rk, now);
+    if (recent.size > 500) recent.clear();
+    const color = ev.blocked ? blockedColor : devColors[slot];
+    const travel = home && !ev.blocked && !reducedMotion.matches && Math.hypot(x - hx, y - hy) >= 0.5;
+    const pl = travel ? { ...pulsePath(x, y), t0: now } : { lut: new Float32Array([x, y, 0]), len: 0, dur: 1, t0: now - 1 };
+    pl.color = color;
+    pl.rgb = color && typeof mapglColor === 'function' ? mapglColor(color) : null;
+    if (mgl) { pulses.push(pl); mgl.setPulses(pulses); } else if (live2D) live2D.spawn(pl);
+  };
   applyView();
 }
 
@@ -1082,41 +1097,45 @@ function drawBoard(canvas, svg, mask, v) {
   canvas.getContext('2d').putImageData(st.img, 0, 0);
 }
 
-// The dots that travel along the arcs: one tiny element each, moved by a
-// Web Animation of transform and opacity. The browser runs those on the
-// compositor, so no script runs per frame and only the few pixels the dots
-// cover are redrawn. (A canvas over the map, redrawn every frame, made the
-// browser re-composite the whole map 60 times a second and lagged laptops,
-// worst in full screen.) Returns a function that moves the paths to a new
-// view; the animations keep their timing. Pauses while off screen.
+// The 2D map's pulses (without WebGL): one tiny element per request, moved
+// once by a Web Animation of transform and opacity, then removed. The
+// browser runs those on the compositor, so no script runs per frame.
+// Returns spawn(pulse) and move(ox, oy, k), the map-to-screen mapping of
+// the current view (pulses in flight take their new paths).
 let stopPulses = null;
-function runPulses(layer, pulses) {
+function runPulses(layer) {
   if (stopPulses) stopPulses();
-  const now = performance.now();
-  const dots = pulses.map((pl) => {
-    const el = h('i', pl.color ? { style: `background:${pl.color}` } : {});
-    layer.append(el);
-    const anim = el.animate([{ opacity: 0 }, { opacity: 0 }], { duration: pl.dur, iterations: Infinity });
-    anim.currentTime = (now + pl.off) % pl.dur;
-    return { pl, anim };
-  });
-  const io = new IntersectionObserver((es) => {
-    const on = es[es.length - 1].isIntersecting;
-    for (const d of dots) if (on) d.anim.play(); else d.anim.pause();
-  });
-  io.observe(layer);
-  stopPulses = () => { io.disconnect(); for (const d of dots) d.anim.cancel(); stopPulses = null; };
-  const fade = (t) => (t < 0.15 ? (t / 0.15) * 0.45 : t > 0.75 ? ((1 - t) / 0.25) * 0.45 : 0.45);
-  // ox, oy, k: the map-to-screen mapping of the current view.
-  return (ox, oy, k) => {
-    for (const { pl, anim } of dots) {
-      const { lut, len } = pl, frames = [];
-      for (let j = 0; j < lut.length; j += 3) {
-        const t = len ? Math.min(1, lut[j + 2] / len) : 0; // the table is Float32: keep offsets within 0–1
-        frames.push({ offset: t, opacity: fade(t), transform: `translate(${(ox + lut[j] * k).toFixed(1)}px,${(oy + lut[j + 1] * k).toFixed(1)}px)` });
-      }
-      anim.effect.setKeyframes(frames);
+  const active = new Set();
+  let view = null;
+  stopPulses = () => { for (const d of active) d.anim.cancel(); active.clear(); stopPulses = null; };
+  const fade = (t) => (t < 0.1 ? (t / 0.1) * 0.6 : 0.6);
+  const at = (x, y, sc = 1) => `translate(${(view.ox + x * view.k).toFixed(1)}px,${(view.oy + y * view.k).toFixed(1)}px) scale(${sc})`;
+  const frames = (pl) => {
+    const { lut, len } = pl, n = lut.length;
+    if (!len) return [{ opacity: 0, transform: at(lut[0], lut[1], 1) }, { offset: 0.15, opacity: 0.9, transform: at(lut[0], lut[1], 2.4) }, { opacity: 0, transform: at(lut[0], lut[1], 2.4) }];
+    const out = [];
+    for (let j = 0; j < n; j += 3) {
+      const t = Math.min(1, lut[j + 2] / len) * 0.8; // the table is Float32: keep offsets within 0–1
+      out.push({ offset: t, opacity: fade(t / 0.8), transform: at(lut[j], lut[j + 1]) });
     }
+    // Landed: the place flashes.
+    out.push({ offset: 0.86, opacity: 0.9, transform: at(lut[n - 3], lut[n - 2], 2.4) }, { offset: 1, opacity: 0, transform: at(lut[n - 3], lut[n - 2], 2.4) });
+    return out;
+  };
+  return {
+    spawn(pl) {
+      if (!view || active.size >= 150) return;
+      const el = h('i');
+      if (pl.color) el.style.setProperty('background', pl.color);
+      layer.append(el);
+      const d = { pl, anim: el.animate(frames(pl), { duration: pl.len ? pl.dur / 0.8 : 700 }) };
+      active.add(d);
+      d.anim.onfinish = () => { el.remove(); active.delete(d); };
+    },
+    move(ox, oy, k) {
+      view = { ox, oy, k };
+      for (const d of active) d.anim.effect.setKeyframes(frames(d.pl));
+    },
   };
 }
 
@@ -1504,6 +1523,47 @@ async function loadLog(append, refresh) {
   renderLog();
 }
 
+// Live requests for the map: Pi-hole writes its query log in batches
+// (once a minute by default), so the map follows the log and plays each
+// request back at its own time plus the delay it sees, keeping the real
+// rhythm of the traffic a little behind it. Same as the globe.
+const mapFollow = { lastId: 0, key: '', lag: 75000, ages: [], queue: [], busy: false };
+async function followMapLog() {
+  const F = mapFollow, m = state.map;
+  if (!m || !m.pihole || document.hidden || F.busy) return;
+  const key = `${state.mapFilter}|${state.mapClient}`;
+  if (key !== F.key) { F.key = key; F.lastId = 0; F.queue = []; }
+  const qs = new URLSearchParams({ range: '1h', limit: '500' });
+  if (F.lastId) qs.set('after', F.lastId);
+  if (state.mapFilter !== 'all') qs.set('outcome', state.mapFilter);
+  if (state.mapClient) qs.set('client', state.mapClient);
+  F.busy = true;
+  const d = await fetch(`api/log?${qs}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  F.busy = false;
+  if (!d || !d.rows || !d.rows.length || key !== F.key) return;
+  const rows = d.rows.slice().reverse(); // oldest first
+  const now = Date.now();
+  if (F.lastId) { // not the first look back: measure the delay
+    F.ages.push(now - rows[0].time * 1000);
+    if (F.ages.length > 12) F.ages.shift();
+    F.lag = Math.min(120000, Math.max(5000, Math.max(...F.ages) + 2000));
+  }
+  F.lastId = rows[rows.length - 1].id;
+  for (const row of rows) {
+    const at = row.time * 1000 + F.lag;
+    if (at >= now - 1000) F.queue.push({ at, domain: row.domain, client: row.client, blocked: row.outcome === 'blocked' });
+  }
+  F.queue.sort((a, b) => a.at - b.at);
+}
+setInterval(followMapLog, 10000);
+setInterval(() => {
+  const F = mapFollow, wall = Date.now();
+  while (F.queue.length && F.queue[0].at <= wall) {
+    const ev = F.queue.shift();
+    if (ev.at > wall - 2000 && mapLive) mapLive(ev); // skip what piled up while hidden
+  }
+}, 100);
+
 async function loadMap() {
   const qs = new URLSearchParams({ range: state.range, filter: state.mapFilter });
   if (state.mapClient) qs.set('client', state.mapClient);
@@ -1511,7 +1571,7 @@ async function loadMap() {
   loadMap.want = want;
   const mp = await fetch(`api/map?${want}`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
   if (loadMap.want !== want) return null; // a newer request replaced this one
-  if (mp) state.map = mp;
+  if (mp) { state.map = mp; followMapLog(); }
   return mp;
 }
 

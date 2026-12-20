@@ -4,10 +4,12 @@
 //   1. the board: a fixed grid of discs over the screen, lit where there's
 //      land under the disc's centre. A fragment shader looks each disc up
 //      in the land mask, so a pan or zoom is just new numbers for it.
-//   2. pulses: traffic running out along the arcs lights up the board's
-//      discs as it passes, with a short fading trail, like a flip-dot sign.
-//   3. the arcs, as thin anti-aliased ribbons.
-//   4. marks: places, groups and home, as discs with a rim.
+//   2. pulses: each request, as Pi-hole logs it, runs out from home and
+//      lights the board's discs as it passes, with a short fading trail,
+//      like a flip-dot sign; the disc it lands on flashes.
+//   3. the arcs, as thin ribbons with a soft glow.
+//   4. marks: places, groups and home, as discs with a rim, each on the
+//      board disc it falls in.
 //
 // Positions stay in map units on the chip; the view (offset and scale to
 // screen px) is a uniform. Script work per frame is placing the ~40 pulses.
@@ -44,15 +46,16 @@ const MAPGL_VS_DISC = `#version 300 es
 in vec2 aCorner;
 in vec4 aGeom;   // x, y, radius px, rim width px
 in vec4 aFill, aRim;
-in float aScreen; // 1: x, y are css px; 0: map units
+in float aScreen; // 1: x, y are css px (already on a board disc); 0: map units, onto a board disc; -1: map units, exactly
 uniform vec3 uView;
-uniform vec2 uSize;
-uniform float uDpr;
+uniform vec2 uSize, uGrid;
+uniform float uDpr, uPitch;
 out vec2 vLocal;
 out float vR, vW;
 out vec4 vFill, vRim;
 void main() {
   vec2 c = aScreen > 0.5 ? aGeom.xy : uView.xy + aGeom.xy * uView.z;
+  if (abs(aScreen) < 0.5) c = uGrid + (floor((c - uGrid) / uPitch) + 0.5) * uPitch; // onto its board disc
   float ext = aGeom.z + aGeom.w * 0.5 + 1.0;
   vLocal = aCorner * ext;
   vec2 css = c + vLocal;
@@ -75,7 +78,7 @@ void main() {
   if (o.a <= 0.0) discard;
 }`;
 
-// Arc segments: one ribbon quad per segment.
+// Arc segments: one ribbon quad per segment, wide enough for the glow.
 const MAPGL_VS_ARC = `#version 300 es
 in vec2 aCorner;  // x: 0 start / 1 end, y: side -1 / 1
 in vec4 aSeg;     // start and end, map units
@@ -90,7 +93,7 @@ void main() {
   float len = length(dir);
   dir = len > 0.0 ? dir / len : vec2(1.0, 0.0);
   vec2 n = vec2(-dir.y, dir.x);
-  float hw = uWidth * 0.5 + 1.0 / uDpr;
+  float hw = uWidth * 0.5 + 6.0 + 1.0 / uDpr; // line, glow, edge
   vec2 css = mix(a, b, aCorner.x) + n * aCorner.y * hw;
   vSide = aCorner.y * hw; vAlpha = aAlpha;
   gl_Position = vec4(css.x / uSize.x * 2.0 - 1.0, 1.0 - css.y / uSize.y * 2.0, 0.0, 1.0);
@@ -103,7 +106,10 @@ uniform float uDpr, uWidth;
 uniform vec4 uColor; // straight alpha
 out vec4 o;
 void main() {
-  float a = clamp((uWidth * 0.5 - abs(vSide)) * uDpr + 0.5, 0.0, 1.0) * vAlpha * uColor.a;
+  float d = abs(vSide); // css px from the line's centre
+  float core = clamp((uWidth * 0.5 - d) * uDpr + 0.5, 0.0, 1.0);
+  float glow = exp(-d * d / 8.0) * 0.42 + exp(-d * d / 30.0) * 0.12; // a tight halo and a wider haze
+  float a = max(core, glow) * vAlpha * uColor.a;
   o = vec4(uColor.rgb * a, a);
 }`;
 
@@ -141,12 +147,13 @@ function mapglArcData(arcs) {
   }
   return { data: d, n: i };
 }
-// marks: [{ x, y (map units), r, w (css px), fill, rim ([r,g,b,a] straight) }]
+// marks: [{ x, y (map units), r, w (css px), fill, rim ([r,g,b,a] straight), exact? }]
+// A mark sits on the board disc it falls in, unless exact (it has a label).
 function mapglMarkData(list) {
   const d = new Float32Array(list.length * MAPGL_DISC);
   list.forEach((m, i) => {
     const f = m.fill || [0, 0, 0, 0], s = m.rim || [0, 0, 0, 0];
-    d.set([m.x, m.y, m.r, m.w || 0, f[0] * f[3], f[1] * f[3], f[2] * f[3], f[3], s[0] * s[3], s[1] * s[3], s[2] * s[3], s[3], 0], i * MAPGL_DISC);
+    d.set([m.x, m.y, m.r, m.w || 0, f[0] * f[3], f[1] * f[3], f[2] * f[3], f[3], s[0] * s[3], s[1] * s[3], s[2] * s[3], s[3], m.exact ? -1 : 0], i * MAPGL_DISC);
   });
   return d;
 }
@@ -158,8 +165,11 @@ function mapglGrid(cw, ch, pitch) {
 // Pulses: each lights the board disc under it and the two behind it, in
 // its device's colour (pl.rgb, else fallback). Brightest light wins where
 // trails cross. Writes lit discs into out.data (grown as needed); returns
-// how many.
+// how many. A pulse with t0 runs once, from t0: when it lands, the disc
+// at its end flashes for MAPGL_FLASH ms, then the pulse is taken out of
+// the list (so the caller's loop stops when none are left).
 const mapglFade = (t) => (t < 0.12 ? t / 0.12 : t > 0.8 ? (1 - t) / 0.2 : 1);
+const MAPGL_FLASH = 700;
 function mapglAt(pl, dist) {
   const { lut } = pl;
   let j = 1;
@@ -171,17 +181,34 @@ function mapglLit(pulses, view, pitch, cw, ch, now, fallback, cells, out) {
   cells.clear();
   if (!pulses.length) return 0;
   const { gx, gy } = mapglGrid(cw, ch, pitch), step = pitch / view.k; // one disc, in map units
-  for (const pl of pulses) {
-    const t = ((now + pl.off) % pl.dur) / pl.dur, head = mapglFade(t) * 0.95;
+  const light = (x, y, v, c) => {
+    const cx = Math.floor((view.ox + x * view.k - gx) / pitch), cy = Math.floor((view.oy + y * view.k - gy) / pitch);
+    if (cx < 0 || cy < 0 || cx * pitch + gx > cw || cy * pitch + gy > ch) return;
+    const key = cy * 4096 + cx, was = cells.get(key);
+    if (!was || v > was.v) cells.set(key, { v, c });
+  };
+  for (let i = pulses.length - 1; i >= 0; i--) {
+    const pl = pulses[i], c = pl.rgb || fallback;
+    let t, head;
+    if (pl.t0 != null) {
+      t = (now - pl.t0) / pl.dur;
+      if (t < 0) continue;
+      if (t >= 1) { // landed
+        const f = 1 - (now - pl.t0 - pl.dur) / MAPGL_FLASH;
+        if (f <= 0) pulses.splice(i, 1);
+        else light(pl.lut[pl.lut.length - 3], pl.lut[pl.lut.length - 2], f, c);
+        continue;
+      }
+      head = Math.min(1, t / 0.08) * 0.95;
+    } else {
+      t = ((now + pl.off) % pl.dur) / pl.dur;
+      head = mapglFade(t) * 0.95;
+    }
     for (let j = 0; j < 3; j++) {
       const s = t * pl.len - j * step;
       if (s < 0) break;
       const [x, y] = mapglAt(pl, s);
-      const cx = Math.floor((view.ox + x * view.k - gx) / pitch), cy = Math.floor((view.oy + y * view.k - gy) / pitch);
-      if (cx < 0 || cy < 0 || cx * pitch + gx > cw || cy * pitch + gy > ch) continue;
-      const key = cy * 4096 + cx, v = head * (j === 0 ? 1 : j === 1 ? 0.5 : 0.22);
-      const was = cells.get(key);
-      if (!was || v > was.v) cells.set(key, { v, c: pl.rgb || fallback });
+      light(x, y, head * (j === 0 ? 1 : j === 1 ? 0.5 : 0.22), c);
     }
   }
   const n = cells.size;
@@ -343,6 +370,8 @@ function createMapGL(canvas, mask) {
       gl.uniform3f(disc.u.uView, view.ox, view.oy, view.k);
       gl.uniform2f(disc.u.uSize, cw, ch);
       gl.uniform1f(disc.u.uDpr, dpr);
+      gl.uniform2f(disc.u.uGrid, gx, gy);
+      gl.uniform1f(disc.u.uPitch, pitch);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
     };
     discs(lit, placePulses(now));
@@ -402,7 +431,8 @@ function createMapGL(canvas, mask) {
       marks.n = list.length;
       redraw();
     },
-    // pulses: [{ lut, len, dur, off, rgb? }] as the 2D map uses them
+    // pulses: [{ lut, len, dur, off or t0, rgb? }] as the 2D map uses them;
+    // call again after adding to the list, to wake the loop
     setPulses(list) { pulses = list; redraw(); },
     destroy() {
       dead = true;

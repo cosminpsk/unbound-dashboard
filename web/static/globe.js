@@ -153,15 +153,30 @@ const dotsMat = new ShaderMaterial({
       gl_FragColor = vec4(mix(sea, land, vLand), a * mix(0.35, 1.0, limb));
     }`,
 });
+// The grid: rows of latitude, each with as many dots as fit round it,
+// odd rows shifted half a step.
+const DOT_LAT0 = -84;
+const dotRows = [];
+for (let r = 0; DOT_LAT0 + r * DOT_STEP <= 84; r++) {
+  const lat = DOT_LAT0 + r * DOT_STEP;
+  dotRows.push({ lat, n: Math.max(1, Math.round((360 * Math.cos((lat * Math.PI) / 180)) / DOT_STEP)), off: r % 2 ? 0.5 : 0 });
+}
+// The grid dot nearest a lat/lon: places light whole dots, like the
+// dashboard's flip-dot board, rather than sitting between them.
+function dotAt(lat, lon) {
+  const r = Math.max(0, Math.min(dotRows.length - 1, Math.round((lat - DOT_LAT0) / DOT_STEP)));
+  const row = dotRows[r], step = 360 / row.n;
+  const i = (((Math.round((lon + 180) / step - row.off)) % row.n) + row.n) % row.n;
+  return { key: r * 100000 + i, lat: row.lat, lon: -180 + (i + row.off) * step };
+}
 let dots = null;
 function buildDots(world) {
   const isLand = landTest(world);
   const pos = [], land = [];
   const v = new Vector3();
-  for (let lat = -84; lat <= 84; lat += DOT_STEP) {
-    const n = Math.max(1, Math.round((360 * Math.cos((lat * Math.PI) / 180)) / DOT_STEP));
+  for (const { lat, n, off } of dotRows) {
     for (let i = 0; i < n; i++) {
-      const lon = -180 + (i + (Math.round(lat / DOT_STEP) % 2 ? 0.5 : 0)) * (360 / n);
+      const lon = -180 + (i + off) * (360 / n);
       toVec(lat, lon, 1.001, v);
       pos.push(v.x, v.y, v.z);
       land.push(isLand(lat, lon) ? 1 : 0);
@@ -174,39 +189,39 @@ function buildDots(world) {
   globe.add(dots);
 }
 
-// Places and home: round markers that keep their size on screen.
-const markUniforms = { uDpr: { value: 1 }, uTime: { value: 0 } };
+// Places and home: grid dots lit in their colour, the size of a dot (so
+// they grow as you zoom in), with a soft glow so they read from afar.
+const markUniforms = { uDpr: { value: 1 }, uTime: { value: 0 }, uScale: dotUniforms.uScale, uSize: dotUniforms.uSize };
 const marksMat = new ShaderMaterial({
   transparent: true, depthWrite: false, uniforms: markUniforms,
-  vertexShader: `attribute vec3 aColor; attribute float aSize; attribute float aRing; attribute float aFlash;
-    uniform float uDpr; varying vec3 vColor; varying float vRing; varying float vFacing; varying float vFlash; varying float vSize;
+  vertexShader: `attribute vec3 aColor; attribute float aRing; attribute float aFlash;
+    uniform float uDpr, uScale, uSize; varying vec3 vColor; varying float vRing; varying float vFacing; varying float vFlash; varying float vBase; varying float vGrow;
     void main() {
       vec4 mv = modelViewMatrix * vec4(position, 1.0);
       vFacing = dot(normalize(normalMatrix * position), normalize(-mv.xyz));
+      if (vFacing < 0.0) { gl_PointSize = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
       vColor = aColor; vRing = aRing; vFlash = aFlash;
-      vSize = aSize * (1.0 + aRing * 2.6 + aFlash * 1.5) * uDpr;
-      if (vFacing < 0.05) { gl_PointSize = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
-      gl_PointSize = vSize;
+      vBase = max(uSize * uScale / -mv.z, 3.0 * uDpr); // one grid dot, never tiny
+      vGrow = 1.8 + aRing * 1.6 + aFlash * 1.2;       // room for the glow, ripple and flash
+      gl_PointSize = vBase * vGrow;
       gl_Position = projectionMatrix * mv;
     }`,
-  fragmentShader: `uniform float uTime; varying vec3 vColor; varying float vRing; varying float vFacing; varying float vFlash; varying float vSize;
+  fragmentShader: `uniform float uTime; varying vec3 vColor; varying float vRing; varying float vFacing; varying float vFlash; varying float vBase; varying float vGrow;
     void main() {
-      vec2 p = gl_PointCoord * 2.0 - 1.0;
-      float d = length(p);
-      float aa = 2.0 / vSize;
-      float scale = 1.0 + vRing * 2.6 + vFlash * 1.5;
-      float core = 1.0 - smoothstep(1.0 / scale - aa, 1.0 / scale, d);
-      float a = core;
-      vec3 c = vColor;
+      float d = length(gl_PointCoord * 2.0 - 1.0) * vGrow; // 1.0 = the edge of a grid cell
+      float aa = 2.0 / vBase;
+      float core = 1.0 - smoothstep(0.86 - aa, 0.86, d);   // a touch bigger than a plain dot
+      float glow = (1.0 - smoothstep(0.8, 1.8, d)) * 0.28;
+      float a = max(core, glow);
       if (vRing > 0.5) { // home: a ripple going out
         float t = fract(uTime * 0.6);
-        float r = mix(1.0 / scale, 1.0, t);
-        a = max(core, (1.0 - smoothstep(0.0, aa * 2.0, abs(d - r))) * (1.0 - t) * 0.8);
+        float r = mix(0.9, vGrow, t);
+        a = max(a, (1.0 - smoothstep(0.0, aa * 2.0 + 0.08, abs(d - r))) * (1.0 - t) * 0.8);
       }
-      if (vFlash > 0.0) a = max(a, (1.0 - smoothstep(0.0, 1.0, d)) * vFlash * 0.7);
-      float limb = smoothstep(0.05, 0.3, vFacing);
-      if (a * limb <= 0.0) discard;
-      gl_FragColor = vec4(c, a * limb);
+      if (vFlash > 0.0) a = max(a, (1.0 - smoothstep(0.0, vGrow, d)) * vFlash * 0.65);
+      a *= smoothstep(0.0, 0.25, vFacing);
+      if (a <= 0.0) discard;
+      gl_FragColor = vec4(vColor, a);
     }`,
 });
 let marks = null, flashAttr = null;
@@ -223,9 +238,11 @@ let arcs = null;
 // Pulses: a bright head and a fading tail, in the sender's colour.
 const TRAIL = 6;
 const pulseMat = new ShaderMaterial({
-  transparent: true, depthWrite: false, blending: AdditiveBlending, uniforms: { uDpr: markUniforms.uDpr },
-  vertexShader: `attribute vec3 aColor; attribute float aSize; uniform float uDpr; varying vec3 vColor;
-    void main() { vColor = aColor; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = aSize * uDpr; gl_Position = projectionMatrix * mv; }`,
+  transparent: true, depthWrite: false, blending: AdditiveBlending, uniforms: markUniforms,
+  vertexShader: `attribute vec3 aColor; attribute float aSize; uniform float uDpr, uScale, uSize; varying vec3 vColor;
+    void main() { vColor = aColor; vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = aSize * max(uSize * uScale / -mv.z, 4.0 * uDpr); // in grid dots
+      gl_Position = projectionMatrix * mv; }`,
   fragmentShader: `varying vec3 vColor;
     void main() { vec2 p = gl_PointCoord * 2.0 - 1.0; float d = length(p); float a = 1.0 - smoothstep(0.2, 1.0, d); if (a <= 0.0) discard; gl_FragColor = vec4(vColor * a, 1.0); }`,
 });
@@ -252,54 +269,70 @@ function clearData() {
   pulses = [];
 }
 
-let places = []; // [{ l, v (Vector3 on the surface), size, kind }]
+let places = []; // [{ l, kind, cell }]
+let cells = [];  // lit grid dots: [{ v, places (busiest first), allowed, blocked, devices, kind, index }]
 function buildData(data) {
   clearData();
   const locs = (data && data.locations) || [];
   const home = data && data.home;
-  const max = Math.max(1, ...locs.map((l) => l.domains));
-  places = locs.map((l) => ({ l, v: toVec(l.lat, l.lon, 1.004), size: 3.5 + 6 * Math.sqrt(l.domains / max), kind: l.kind }));
+  places = locs.map((l) => ({ l, kind: l.kind }));
+  const byKey = new Map();
+  for (const p of places) {
+    const g = dotAt(p.l.lat, p.l.lon);
+    let c = byKey.get(g.key);
+    if (!c) { c = { v: toVec(g.lat, g.lon, 1.003), places: [], allowed: 0, blocked: 0, devices: new Map() }; byKey.set(g.key, c); }
+    c.places.push(p);
+    p.cell = c;
+    if (p.kind === 'blocked') c.blocked += p.l.domains;
+    else {
+      c.allowed += p.l.domains;
+      for (const d of p.l.devices || []) c.devices.set(d.ip, (c.devices.get(d.ip) || 0) + d.n);
+    }
+  }
+  cells = [...byKey.values()];
+  for (const c of cells) c.kind = c.allowed >= c.blocked ? 'allowed' : 'blocked';
 
-  // Markers: places (big under small), then home on top.
-  const sorted = [...places].sort((a, b) => b.size - a.size);
-  const n = sorted.length + (home ? 1 : 0);
-  const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), size = new Float32Array(n), ring = new Float32Array(n), flash = new Float32Array(n);
-  sorted.forEach((p, i) => {
-    p.index = i;
-    pos.set([p.v.x, p.v.y, p.v.z], i * 3);
-    const c = p.kind === 'blocked' ? COLORS.blocked : COLORS.allowed;
-    col.set([c.r, c.g, c.b], i * 3);
-    size[i] = p.size;
+  // Lit dots, then home on top.
+  const n = cells.length + (home ? 1 : 0);
+  const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), ring = new Float32Array(n), flash = new Float32Array(n);
+  cells.forEach((c, i) => {
+    c.index = i;
+    pos.set([c.v.x, c.v.y, c.v.z], i * 3);
+    const k = c.kind === 'blocked' ? COLORS.blocked : COLORS.allowed;
+    col.set([k.r, k.g, k.b], i * 3);
   });
   let homeV = null;
   if (home) {
-    homeV = toVec(home.lat, home.lon, 1.005);
+    const g = dotAt(home.lat, home.lon);
+    homeV = toVec(g.lat, g.lon, 1.004);
     const i = n - 1;
     pos.set([homeV.x, homeV.y, homeV.z], i * 3);
     col.set([COLORS.home.r, COLORS.home.g, COLORS.home.b], i * 3);
-    size[i] = 6; ring[i] = 1;
+    ring[i] = 1;
   }
   const mg = new BufferGeometry();
   mg.setAttribute('position', new BufferAttribute(pos, 3));
   mg.setAttribute('aColor', new BufferAttribute(col, 3));
-  mg.setAttribute('aSize', new BufferAttribute(size, 1));
   mg.setAttribute('aRing', new BufferAttribute(ring, 1));
   flashAttr = new BufferAttribute(flash, 1);
   mg.setAttribute('aFlash', flashAttr);
   marks = new Points(mg, marksMat);
+  marks.frustumCulled = false;
   marks.renderOrder = 3;
   globe.add(marks);
 
-  // Arcs and pulses: the busiest allowed places (blocked names never left).
+  // Arcs and pulses: to the busiest dots names were allowed to (blocked
+  // names never left).
   if (homeV) {
     const from = homeV.clone().normalize();
-    const targets = places.filter((p) => p.kind !== 'blocked').slice(0, 60);
+    const targets = cells.filter((c) => c.allowed > 0).sort((a, b) => b.allowed - a.allowed).slice(0, 60);
+    const max = Math.max(1, ...targets.map((c) => c.allowed));
     const linePos = [], lineAlpha = [];
-    targets.forEach((p, i) => {
-      const to = p.v.clone().normalize();
-      if (from.angleTo(to) < 0.002) return;
+    targets.forEach((c, i) => {
+      const to = c.v.clone().normalize();
+      if (from.angleTo(to) < 0.002) return; // home's own dot
       const { pts, angle } = arcPath(from, to);
-      const alpha = 0.18 + 0.5 * Math.sqrt(p.l.domains / max);
+      const alpha = 0.18 + 0.5 * Math.sqrt(c.allowed / max);
       for (let j = 0; j < pts.length - 1; j++) {
         linePos.push(pts[j].x, pts[j].y, pts[j].z, pts[j + 1].x, pts[j + 1].y, pts[j + 1].z);
         const e = (k) => alpha * Math.min(1, Math.min(k, ARC_SEGS - k) / 6 + 0.35); // softer at the ends
@@ -308,10 +341,10 @@ function buildData(data) {
       if (reducedMotion.matches) return;
       // One pulse per device group that asked for names here.
       const slots = [];
-      for (const d of p.l.devices || []) { const s = deviceSlot(data.devices, d.ip); if (!slots.includes(s)) slots.push(s); }
+      for (const [ip] of [...c.devices].sort((a, b) => b[1] - a[1])) { const s = deviceSlot(data.devices, ip); if (!slots.includes(s)) slots.push(s); }
       if (!slots.length) slots.push(-1);
       const dur = 1600 + 2600 * (angle / Math.PI);
-      slots.slice(0, 3).forEach((s, k, all) => pulses.push({ pts, dur, off: (i * 0.37 + k / all.length) * dur, slot: s, place: p, last: 0 }));
+      slots.slice(0, 3).forEach((s, k, all) => pulses.push({ pts, dur, off: (i * 0.37 + k / all.length) * dur, slot: s, cell: c, last: 0 }));
     });
     const ag = new BufferGeometry();
     ag.setAttribute('position', new Float32BufferAttribute(linePos, 3));
@@ -329,7 +362,7 @@ function buildData(data) {
       for (let k = 0; k < TRAIL; k++) {
         const f = 1 - k / TRAIL;
         pc.set([c.r * f, c.g * f, c.b * f], (i * TRAIL + k) * 3);
-        ps[i * TRAIL + k] = 7 * (0.45 + 0.55 * f);
+        ps[i * TRAIL + k] = 1.5 * (0.45 + 0.55 * f);
       }
     });
     pg.setAttribute('aColor', new BufferAttribute(pc, 3));
@@ -350,7 +383,7 @@ function stepPulses(now) {
   for (let i = 0; i < flash.length; i++) flash[i] *= 0.92;
   pulses.forEach((pl, i) => {
     const t = ((now + pl.off) % pl.dur) / pl.dur;
-    if (t < pl.last) flash[pl.place.index] = 1; // arrived
+    if (t < pl.last) flash[pl.cell.index] = 1; // arrived
     pl.last = t;
     for (let k = 0; k < TRAIL; k++) {
       const tk = Math.max(0, t - k * 0.012);
@@ -411,19 +444,25 @@ controls.addEventListener('change', wake);
 // ------------------------------------------------------------ hover & tooltip
 const tip = $('tip');
 let hovered = null, pinned = null, pointer = null;
+// The lit dot under the pointer (or close to it).
 function nearestPlace(x, y) {
   const r = canvas.getBoundingClientRect(), camDir = camera.position.clone().normalize();
-  let best = null, bestD = 14;
-  for (const p of places) {
-    if (p.v.clone().normalize().dot(camDir) < 0.15) continue; // the far side
-    tmp.copy(p.v).project(camera);
+  const dpr = renderer.getPixelRatio();
+  let best = null, bestD = Infinity;
+  for (const c of cells) {
+    if (c.v.clone().normalize().dot(camDir) < 0.15) continue; // the far side
+    const dotPx = (dotUniforms.uSize.value * dotUniforms.uScale.value) / camera.position.distanceTo(c.v) / dpr;
+    tmp.copy(c.v).project(camera);
     const sx = r.left + ((tmp.x + 1) / 2) * r.width, sy = r.top + ((1 - tmp.y) / 2) * r.height;
-    const d = Math.hypot(sx - x, sy - y) - p.size / 2;
-    if (d < bestD) { bestD = d; best = p; }
+    const d = Math.hypot(sx - x, sy - y);
+    if (d < Math.max(10, dotPx * 0.7) && d < bestD) { bestD = d; best = c; }
   }
   return best;
 }
-function showTip(p, x, y) {
+// A dot's details: its busiest place (or the one picked in the list),
+// and the others that share the dot.
+function showTip(cell, x, y) {
+  const p = cell.focus || cell.places[0];
   const l = p.l, blocked = l.kind === 'blocked';
   tip.replaceChildren();
   const b = document.createElement('b');
@@ -449,6 +488,13 @@ function showTip(p, x, y) {
     ex.textContent = l.examples.slice(0, 4).join(', ') + (l.domains > 4 ? ` +${full.format(l.domains - 4)} more` : '');
     tip.append(ex);
   }
+  const others = cell.places.filter((o) => o !== p);
+  if (others.length) {
+    const sh = document.createElement('div');
+    sh.className = 'ex';
+    sh.textContent = `Same dot: ${others.slice(0, 3).map((o) => `${placeName(o.l)}${o.kind === 'blocked' ? ' (blocked)' : ''} · ${full.format(o.l.domains)}`).join(', ')}${others.length > 3 ? ` +${others.length - 3} more` : ''}`;
+    tip.append(sh);
+  }
   tip.hidden = false;
   const tw = tip.offsetWidth, th = tip.offsetHeight;
   tip.style.setProperty('left', `${Math.min(window.innerWidth - tw - 8, Math.max(8, x + 14))}px`);
@@ -470,6 +516,7 @@ canvas.addEventListener('pointerdown', (e) => { downAt = { x: e.clientX, y: e.cl
 canvas.addEventListener('pointerup', (e) => {
   if (!downAt || Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 5) return; // a drag, not a tap
   const p = nearestPlace(e.clientX, e.clientY);
+  if (pinned) pinned.focus = null;
   pinned = p && p !== pinned ? p : null;
   if (pinned) { showTip(pinned, e.clientX, e.clientY); pauseSpin(1e9); } else { hideTip(); pauseSpin(3000); }
 });
@@ -509,8 +556,10 @@ function fillHud() {
     b.append(dot, name, n);
     b.addEventListener('click', () => {
       flyTo(p.l.lat, p.l.lon, 2.4);
-      pinned = p;
-      setTimeout(() => { if (pinned === p) { tmp.copy(p.v).project(camera); showTip(p, ((tmp.x + 1) / 2) * window.innerWidth, ((1 - tmp.y) / 2) * window.innerHeight); } }, reducedMotion.matches ? 0 : 1150);
+      if (pinned) pinned.focus = null;
+      pinned = p.cell;
+      pinned.focus = p;
+      setTimeout(() => { if (pinned === p.cell) { tmp.copy(p.cell.v).project(camera); showTip(p.cell, ((tmp.x + 1) / 2) * window.innerWidth, ((1 - tmp.y) / 2) * window.innerHeight); } }, reducedMotion.matches ? 0 : 1150);
     });
     li.append(b);
     ol.append(li);

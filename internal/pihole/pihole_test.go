@@ -183,6 +183,10 @@ func TestLogFiltersAndPaging(t *testing.T) {
 	if c, _ := r.Log(ctx, LogQuery{From: from, Limit: 50, Client: "100.2.2.2"}); len(c.Rows) != 1 {
 		t.Errorf("client filter = %d rows", len(c.Rows))
 	}
+	// Following new rows: only those after an id, newest first.
+	if n, _ := r.Log(ctx, LogQuery{From: from, Limit: 50, After: p.Rows[1].ID}); len(n.Rows) != 1 || n.Rows[0].ID != p.Rows[0].ID {
+		t.Errorf("after = %+v", n.Rows)
+	}
 }
 
 func TestDomainsByClient(t *testing.T) {

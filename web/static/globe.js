@@ -1,6 +1,6 @@
 // The globe: where DNS requests go, on a sphere of dots that turns by
-// itself. Lines rise from home to each place names resolved to; pulses in
-// each device's colour run along them. Drag to turn, scroll or pinch to
+// itself. Lines rise from home to each place names resolved to; each new
+// request sends a pulse, in its device's colour. Drag to turn, scroll or pinch to
 // zoom, hover or tap a place for its details.
 import {
   WebGLRenderer, Scene, PerspectiveCamera, Group, Mesh, Points, LineSegments, SphereGeometry, BufferGeometry,
@@ -246,7 +246,17 @@ const pulseMat = new ShaderMaterial({
   fragmentShader: `varying vec3 vColor;
     void main() { vec2 p = gl_PointCoord * 2.0 - 1.0; float d = length(p); float a = 1.0 - smoothstep(0.2, 1.0, d); if (a <= 0.0) discard; gl_FragColor = vec4(vColor * a, 1.0); }`,
 });
-let pulses = [], pulsePoints = null;
+// A fixed pool: a pulse takes a free slot, gives it back on landing.
+const MAX_LIVE = 120;
+const live = Array.from({ length: MAX_LIVE }, () => ({ on: false, pts: null, t0: 0, dur: 1, key: 0, slot: 0 }));
+const pulseGeo = new BufferGeometry();
+pulseGeo.setAttribute('position', new BufferAttribute(new Float32Array(MAX_LIVE * TRAIL * 3), 3));
+pulseGeo.setAttribute('aColor', new BufferAttribute(new Float32Array(MAX_LIVE * TRAIL * 3), 3));
+pulseGeo.setAttribute('aSize', new BufferAttribute(new Float32Array(MAX_LIVE * TRAIL).map((_, i) => 1.5 * (0.45 + 0.55 * (1 - (i % TRAIL) / TRAIL))), 1));
+const pulsePoints = new Points(pulseGeo, pulseMat);
+pulsePoints.frustumCulled = false;
+pulsePoints.renderOrder = 2;
+globe.add(pulsePoints);
 
 const ARC_SEGS = 64;
 function arcPath(a, b) {
@@ -264,12 +274,14 @@ function arcPath(a, b) {
 }
 
 function clearData() {
-  for (const o of [marks, arcs, pulsePoints]) if (o) { globe.remove(o); o.geometry.dispose(); }
-  marks = arcs = pulsePoints = null;
-  pulses = [];
+  for (const o of [marks, arcs]) if (o) { globe.remove(o); o.geometry.dispose(); }
+  marks = arcs = null;
+  arcCache.clear();
 }
 
 let places = []; // [{ l, kind, cell }]
+let cellByKey = new Map(), homeDir = null, homeKey = -1;
+const arcCache = new Map(); // dot key → path from home
 let cells = [];  // lit grid dots: [{ v, places (busiest first), allowed, blocked, devices, kind, index }]
 function buildData(data) {
   clearData();
@@ -280,7 +292,7 @@ function buildData(data) {
   for (const p of places) {
     const g = dotAt(p.l.lat, p.l.lon);
     let c = byKey.get(g.key);
-    if (!c) { c = { v: toVec(g.lat, g.lon, 1.003), places: [], allowed: 0, blocked: 0, devices: new Map() }; byKey.set(g.key, c); }
+    if (!c) { c = { key: g.key, v: toVec(g.lat, g.lon, 1.003), places: [], allowed: 0, blocked: 0, devices: new Map() }; byKey.set(g.key, c); }
     c.places.push(p);
     p.cell = c;
     if (p.kind === 'blocked') c.blocked += p.l.domains;
@@ -290,6 +302,8 @@ function buildData(data) {
     }
   }
   cells = [...byKey.values()];
+  cellByKey = byKey;
+  names = new Map((data.names || []).map((x) => [x.domain, x]));
   for (const c of cells) c.kind = c.allowed >= c.blocked ? 'allowed' : 'blocked';
 
   // Lit dots, then home on top.
@@ -305,6 +319,7 @@ function buildData(data) {
   if (home) {
     const g = dotAt(home.lat, home.lon);
     homeV = toVec(g.lat, g.lon, 1.004);
+    homeKey = g.key;
     const i = n - 1;
     pos.set([homeV.x, homeV.y, homeV.z], i * 3);
     col.set([COLORS.home.r, COLORS.home.g, COLORS.home.b], i * 3);
@@ -321,10 +336,11 @@ function buildData(data) {
   marks.renderOrder = 3;
   globe.add(marks);
 
-  // Arcs and pulses: to the busiest dots names were allowed to (blocked
-  // names never left).
+  // Arcs: to the busiest dots names were allowed to (blocked names never
+  // left). Pulses run on them, and on any other dot, as requests happen.
+  homeDir = homeV ? homeV.clone().normalize() : null;
   if (homeV) {
-    const from = homeV.clone().normalize();
+    const from = homeDir;
     const targets = cells.filter((c) => c.allowed > 0).sort((a, b) => b.allowed - a.allowed).slice(0, 60);
     const max = Math.max(1, ...targets.map((c) => c.allowed));
     const linePos = [], lineAlpha = [];
@@ -338,13 +354,6 @@ function buildData(data) {
         const e = (k) => alpha * Math.min(1, Math.min(k, ARC_SEGS - k) / 6 + 0.35); // softer at the ends
         lineAlpha.push(e(j), e(j + 1));
       }
-      if (reducedMotion.matches) return;
-      // One pulse per device group that asked for names here.
-      const slots = [];
-      for (const [ip] of [...c.devices].sort((a, b) => b[1] - a[1])) { const s = deviceSlot(data.devices, ip); if (!slots.includes(s)) slots.push(s); }
-      if (!slots.length) slots.push(-1);
-      const dur = 1600 + 2600 * (angle / Math.PI);
-      slots.slice(0, 3).forEach((s, k, all) => pulses.push({ pts, dur, off: (i * 0.37 + k / all.length) * dur, slot: s, cell: c, last: 0 }));
     });
     const ag = new BufferGeometry();
     ag.setAttribute('position', new Float32BufferAttribute(linePos, 3));
@@ -353,49 +362,114 @@ function buildData(data) {
     arcs.renderOrder = 1;
     globe.add(arcs);
 
-    const pg = new BufferGeometry();
-    const m = pulses.length * TRAIL;
-    pg.setAttribute('position', new BufferAttribute(new Float32Array(m * 3), 3));
-    const pc = new Float32Array(m * 3), ps = new Float32Array(m);
-    pulses.forEach((pl, i) => {
-      const c = pl.slot < 0 ? new Color(0xd6e6fd) : COLORS.slots[pl.slot];
-      for (let k = 0; k < TRAIL; k++) {
-        const f = 1 - k / TRAIL;
-        pc.set([c.r * f, c.g * f, c.b * f], (i * TRAIL + k) * 3);
-        ps[i * TRAIL + k] = 1.5 * (0.45 + 0.55 * f);
-      }
-    });
-    pg.setAttribute('aColor', new BufferAttribute(pc, 3));
-    pg.setAttribute('aSize', new BufferAttribute(ps, 1));
-    pulsePoints = new Points(pg, pulseMat);
-    pulsePoints.frustumCulled = false;
-    pulsePoints.renderOrder = 2;
-    globe.add(pulsePoints);
   }
 }
 
-// Moves the pulses; a place flashes when one lands.
+// ------------------------------------------------------------ live requests
+// Pi-hole writes its query log in batches (once a minute by default), so
+// the globe follows the log and plays each request back at its own time
+// plus the delay it sees: the pulses keep the real rhythm of the traffic,
+// a little behind it.
+let names = new Map();     // domain → { lat, lon, kind } from the map data
+let queue = [];            // [{ at, domain, client, outcome }], oldest first
+let lastId = 0, followKey = '', lag = 75000, summaryBase = '';
+function liveNote() {
+  const d = state.data;
+  if (d && d.pihole && d.domains && summaryBase) $('summary').textContent = `${summaryBase} · live, ~${Math.round(lag / 1000)} s behind`;
+}
+const ages = [];           // how old new rows were when they arrived
+async function follow() {
+  if (!state.data || !state.data.pihole) return;
+  const key = `${state.filter}|${state.client}`;
+  if (key !== followKey) { followKey = key; lastId = 0; queue = []; }
+  const q = new URLSearchParams({ range: '1h', limit: '500' });
+  if (lastId) q.set('after', lastId);
+  if (state.filter !== 'all') q.set('outcome', state.filter);
+  if (state.client) q.set('client', state.client);
+  const d = await getJSON(`api/log?${q}`);
+  if (!d || !d.rows || key !== followKey) return;
+  const rows = d.rows.slice().reverse(); // oldest first
+  if (!rows.length) return;
+  const now = Date.now();
+  if (lastId) { // not the first look back: measure the delay
+    ages.push(now - rows[0].time * 1000);
+    if (ages.length > 12) ages.shift();
+    lag = Math.min(120000, Math.max(5000, Math.max(...ages) + 2000));
+    liveNote();
+  }
+  lastId = rows[rows.length - 1].id;
+  for (const row of rows) {
+    const at = row.time * 1000 + lag;
+    if (at < now - 1000) continue; // already past: history, not news
+    queue.push({ at, domain: row.domain, client: row.client, blocked: row.outcome === 'blocked' });
+  }
+  queue.sort((a, b) => a.at - b.at);
+  wake();
+}
+setInterval(() => { if (!document.hidden) follow(); }, 10000);
+// The loop may sleep (reduced motion, no spin): wake it for due requests.
+setInterval(() => { if (queue.length && queue[0].at <= Date.now()) wake(); }, 250);
+
+function cellFlash(key) {
+  const c = cellByKey.get(key);
+  if (c && flashAttr) { flashAttr.array[c.index] = 1; flashAttr.needsUpdate = true; }
+}
+const recent = new Map(); // `${key}|${slot}` → when its last pulse left
+function play(ev, now) {
+  const n = names.get(ev.domain);
+  if (!n) return; // not located (yet)
+  const g = dotAt(n.lat, n.lon);
+  if (ev.blocked || !homeDir || g.key === homeKey || reducedMotion.matches) { cellFlash(g.key); return; }
+  const slot = state.data.pihole ? deviceSlot(state.data.devices, ev.client) : -1;
+  const rk = `${g.key}|${slot}`;
+  if (now - (recent.get(rk) || -1e9) < 300) return; // a burst to one place: one pulse
+  recent.set(rk, now);
+  const free = live.find((p) => !p.on);
+  if (!free) { cellFlash(g.key); return; }
+  let path = arcCache.get(g.key);
+  if (!path) { path = arcPath(homeDir, toVec(g.lat, g.lon, 1)); arcCache.set(g.key, path); }
+  Object.assign(free, { on: true, pts: path.pts, t0: now, dur: 1100 + 1900 * (path.angle / Math.PI), key: g.key });
+  const c = slot < 0 ? new Color(0xd6e6fd) : COLORS.slots[slot];
+  const col = pulseGeo.attributes.aColor.array, i0 = live.indexOf(free) * TRAIL;
+  for (let k = 0; k < TRAIL; k++) {
+    const f = 1 - k / TRAIL;
+    col[(i0 + k) * 3] = c.r * f; col[(i0 + k) * 3 + 1] = c.g * f; col[(i0 + k) * 3 + 2] = c.b * f;
+  }
+  pulseGeo.attributes.aColor.needsUpdate = true;
+}
+
+// Plays due requests, moves the pulses; a dot flashes when one lands.
+// Returns whether anything is still moving.
 const tmp = new Vector3();
 function stepPulses(now) {
-  if (!pulsePoints) return;
-  const pos = pulsePoints.geometry.attributes.position.array;
-  const flash = flashAttr.array;
-  for (let i = 0; i < flash.length; i++) flash[i] *= 0.92;
-  pulses.forEach((pl, i) => {
-    const t = ((now + pl.off) % pl.dur) / pl.dur;
-    if (t < pl.last) flash[pl.cell.index] = 1; // arrived
-    pl.last = t;
+  const wall = Date.now();
+  while (queue.length && queue[0].at <= wall) {
+    const ev = queue.shift();
+    if (ev.at > wall - 2000) play(ev, now); // skip what piled up while hidden
+  }
+  if (recent.size > 500) recent.clear();
+  let busy = false;
+  if (flashAttr) {
+    const flash = flashAttr.array;
+    for (let i = 0; i < flash.length; i++) if (flash[i] > 0.01) { flash[i] *= 0.92; busy = true; } else flash[i] = 0;
+    flashAttr.needsUpdate = true;
+  }
+  const pos = pulseGeo.attributes.position.array;
+  live.forEach((pl, i) => {
+    if (!pl.on) return;
+    const t = (now - pl.t0) / pl.dur;
+    if (t >= 1) { pl.on = false; cellFlash(pl.key); pos.fill(0, i * TRAIL * 3, (i + 1) * TRAIL * 3); busy = true; return; }
+    busy = true;
     for (let k = 0; k < TRAIL; k++) {
-      const tk = Math.max(0, t - k * 0.012);
+      const tk = t - k * 0.012, o = (i * TRAIL + k) * 3;
+      if (tk <= 0.003) { pos[o] = pos[o + 1] = pos[o + 2] = 0; continue; } // inside the globe until it leaves
       const x = tk * ARC_SEGS, j = Math.min(ARC_SEGS - 1, Math.floor(x)), f = x - j;
-      const a = pl.pts[j], b = pl.pts[j + 1], o = (i * TRAIL + k) * 3;
-      // Hidden inside the globe just as it leaves home and lands.
-      if (t < 0.003 || t > 0.997) { pos[o] = pos[o + 1] = pos[o + 2] = 0; continue; }
+      const a = pl.pts[j], b = pl.pts[j + 1];
       pos[o] = a.x + (b.x - a.x) * f; pos[o + 1] = a.y + (b.y - a.y) * f; pos[o + 2] = a.z + (b.z - a.z) * f;
     }
   });
-  pulsePoints.geometry.attributes.position.needsUpdate = true;
-  flashAttr.needsUpdate = true;
+  pulseGeo.attributes.position.needsUpdate = true;
+  return busy;
 }
 
 // ------------------------------------------------------------ view
@@ -532,6 +606,8 @@ function fillHud() {
   $('summary').textContent = d.domains
     ? `${full.format(d.located)} of ${full.format(d.domains)} ${what} placed · ${full.format(d.locations.length)} places · ${full.format(countries)} ${countries === 1 ? 'country' : 'countries'} · ${RANGE_TEXT[state.range]}`
     : `No requests in ${RANGE_TEXT[state.range]}.`;
+  summaryBase = $('summary').textContent;
+  liveNote();
   if (!d.geoReady) $('summary').textContent = 'Downloading the location database…';
 
   // Device filter.
@@ -572,11 +648,12 @@ function fillHud() {
   if (d.home) lg.append(item('home', d.home.city ? `Home (${d.home.city})` : 'Home'));
   if (places.some((p) => p.kind !== 'blocked')) lg.append(item('', 'Allowed'));
   if (places.some((p) => p.kind === 'blocked')) lg.append(item('blocked', 'Blocked: where it would have gone'));
-  const slots = [...new Set(pulses.map((p) => p.slot).filter((s) => s >= 0))].sort((a, b) => (a || 9) - (b || 9));
+  const devs = (d.pihole && d.devices) || [];
+  const slots = devs.length ? [1, 2, 0].filter((s) => (s ? s <= devs.length : devs.length > 2)) : [];
   if (slots.length) {
     const g = document.createElement('span');
     g.className = 'group';
-    g.textContent = 'Traffic from:';
+    g.textContent = 'Requests from:';
     lg.append(g);
     for (const s of slots) lg.append(item(`slot-${s}`, s ? (d.devices[s - 1].name || d.devices[s - 1].ip) : 'Other devices'));
   }
@@ -632,6 +709,7 @@ async function load() {
   buildData(data);
   fillHud();
   if (firstLoad) { firstLoad = false; homeView(); }
+  follow();
   wake();
 }
 setInterval(() => { if (!document.hidden && !pinned) load(); }, 30000);
@@ -655,7 +733,7 @@ function frame(now) {
   }
   controls.autoRotate = spinOn && now > spinPausedUntil && !fly;
   const changed = controls.update();
-  if (!reducedMotion.matches) { stepPulses(now); moving = true; }
+  if (stepPulses(now)) moving = true;
   if (pinned && changed) { tmp.copy(pinned.v).project(camera); showTip(pinned, ((tmp.x + 1) / 2) * window.innerWidth, ((1 - tmp.y) / 2) * window.innerHeight); }
   renderer.render(scene, camera);
   const ripple = !reducedMotion.matches && state.data && state.data.home; // home's ripple keeps going

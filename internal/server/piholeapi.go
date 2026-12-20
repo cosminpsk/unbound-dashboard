@@ -181,6 +181,12 @@ func (s *Server) piholeLog(w http.ResponseWriter, r *http.Request) {
 	if b, err := strconv.ParseInt(qv.Get("before"), 10, 64); err == nil && b > 0 {
 		q.Before = b
 	}
+	if a, err := strconv.ParseInt(qv.Get("after"), 10, 64); err == nil && a > 0 {
+		q.After = a // the globe follows new rows with this
+	}
+	if n, err := strconv.Atoi(qv.Get("limit")); err == nil && n > 0 && n <= 500 {
+		q.Limit = n
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	page, err := s.PH.Log(ctx, q)

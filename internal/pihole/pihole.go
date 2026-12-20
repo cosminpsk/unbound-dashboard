@@ -358,6 +358,7 @@ type LogQuery struct {
 	Client  string // exact client address
 	Search  string // substring of the domain
 	Before  int64  // only rows with a smaller id (paging)
+	After   int64  // only rows with a larger id (following new rows)
 	Limit   int
 }
 
@@ -396,6 +397,9 @@ func (r *Reader) Log(ctx context.Context, q LogQuery) (LogPage, error) {
 	args := []any{q.From.Unix()}
 	if q.Before > 0 {
 		where, args = append(where, "id < ?"), append(args, q.Before)
+	}
+	if q.After > 0 {
+		where, args = append(where, "id > ?"), append(args, q.After)
 	}
 	switch q.Outcome {
 	case "blocked":

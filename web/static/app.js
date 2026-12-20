@@ -383,8 +383,10 @@ const MAP_MAX_ZOOM = 64; // deep enough to pull apart places in one metro area
 const MAP_FIT_MAX_ZOOM = 6; // the fitted view never zooms in further than this
 const MAP_CLUSTER_PX = 12; // places closer than this on screen are drawn as one group
 
+let activeMapGL = null, mapGLLosses = 0; // after three lost contexts, stay with the 2D map
 function mapChart(fig, world, data) {
   if (stopPulses) stopPulses();
+  if (activeMapGL) { activeMapGL.destroy(); activeMapGL = null; }
   fig.replaceChildren();
   if (!world) { fig.append(h('p', { class: 'empty', text: 'Loading the map…' })); return; }
   const W = world.w, H = world.h;
@@ -403,7 +405,8 @@ function mapChart(fig, world, data) {
 
   const home = data && data.home;
   let hx = 0, hy = 0;
-  const pulses = []; // drawn on a canvas over the map, so the map itself never repaints
+  const pulses = []; // traffic running along the arcs (drawn by WebGL, or the 2D fallback)
+  const arcList = []; // the arcs as curves, for WebGL
   const extent = pts.map((p) => [p.x, p.y]); // what the fitted view must show
   if (home) {
     [hx, hy] = project(world, home.lon, home.lat);
@@ -419,10 +422,12 @@ function mapChart(fig, world, data) {
       const cx = (hx + p.x) / 2 + nx * bend, cy = (hy + p.y) / 2 + ny * bend;
       extent.push([(hx + p.x) / 2 + (nx * bend) / 2, (hy + p.y) / 2 + (ny * bend) / 2]); // the arc's peak
       const id = `arc-${seq}-${i}`;
+      const alpha = 0.16 + 0.42 * share(p.l.domains);
       arcs.append(s('path', {
         id, class: 'arc', d: `M${hx.toFixed(2)},${hy.toFixed(2)}Q${cx.toFixed(2)},${cy.toFixed(2)} ${p.x.toFixed(2)},${p.y.toFixed(2)}`,
-        'stroke-opacity': (0.16 + 0.42 * share(p.l.domains)).toFixed(2),
+        'stroke-opacity': alpha.toFixed(2),
       }));
+      arcList.push({ x0: hx, y0: hy, cx, cy, x1: p.x, y1: p.y, alpha });
       if (reducedMotion.matches) return;
       const dur = Math.min(4.5, Math.max(1.4, (d * basePx) / 110));
       const count = p.l.domains >= max / 2 && max > 1 ? 2 : 1;
@@ -440,7 +445,8 @@ function mapChart(fig, world, data) {
     svg.append(arcs);
     extent.push([hx, hy]);
   }
-  for (const p of [...pts].sort((a, b) => b.rpx - a.rpx)) {
+  const bySize = [...pts].sort((a, b) => b.rpx - a.rpx); // big under small
+  for (const p of bySize) {
     p.el = s('circle', { class: p.l.kind === 'blocked' ? 'bubble blocked' : 'bubble', cx: p.x.toFixed(2), cy: p.y.toFixed(2) });
     svg.append(p.el);
   }
@@ -467,11 +473,11 @@ function mapChart(fig, world, data) {
   const fullBtn = h('button', { type: 'button', class: 'map-btn', id: 'map-full-btn',
     'aria-label': isFull ? 'Close full screen' : 'Full screen', title: isFull ? 'Close full screen (Esc)' : 'Full screen' }, icon(isFull ? 'x' : 'expand'));
   fullBtn.addEventListener('click', () => (isFull ? closeMapFull() : openMapFull()));
-  const pulseLayer = pulses.length ? h('div', { class: 'map-pulses', 'aria-hidden': 'true' }) : null;
-  const board = h('canvas', { class: 'map-board', 'aria-hidden': 'true' });
-  const grille = h('div', { class: 'map-grille', 'aria-hidden': 'true' });
-  board.grille = grille;
-  const wrap = h('div', { class: 'map-wrap' }, board, grille, svg, pulseLayer,
+  // WebGL draws the board, the arcs, the pulses and every dot in one
+  // canvas; the SVG on top keeps the text and takes the pointer. Where
+  // WebGL 2 is missing or would run in software, the 2D layers stand in.
+  const glCanvas = h('canvas', { class: 'map-gl', 'aria-hidden': 'true' });
+  const wrap = h('div', { class: 'map-wrap' }, glCanvas, svg,
     h('div', { class: 'map-controls' },
       fullBtn,
       btn('+', 'Zoom in', () => zoomBy(2)),
@@ -479,6 +485,27 @@ function mapChart(fig, world, data) {
       btn('⟲', 'Fit home and every place', fitView)),
     toast);
   fig.append(wrap);
+  let mgl = null;
+  if (typeof createMapGL === 'function' && mapGLLosses < 3) {
+    try { mgl = createMapGL(glCanvas, landMask(world)); } catch (e) { console.warn('map: WebGL failed, using the 2D map', e); }
+  }
+  let board = null, pulseLayer = null;
+  if (mgl) {
+    activeMapGL = mgl;
+    wrap.classList.add('gl');
+    mgl.setPitch(BOARD_PITCH);
+    const arcEl = svg.querySelector('.arc');
+    const acs = arcEl && getComputedStyle(arcEl);
+    mgl.setArcs(arcList, acs ? mapglColor(acs.stroke) : null, acs ? parseFloat(acs.strokeWidth) || 1 : null);
+    mgl.setPulses(pulses);
+    mgl.onLost = () => { mapGLLosses++; setTimeout(() => { renderMap.last = null; renderMap(); }, 0); };
+  } else {
+    board = h('canvas', { class: 'map-board', 'aria-hidden': 'true' });
+    board.grille = h('div', { class: 'map-grille', 'aria-hidden': 'true' });
+    pulseLayer = pulses.length ? h('div', { class: 'map-pulses', 'aria-hidden': 'true' }) : null;
+    glCanvas.replaceWith(board, board.grille);
+    if (pulseLayer) svg.after(pulseLayer);
+  }
 
   if (!locs.length) {
     fig.append(h('p', { class: 'empty', text: data && !data.geoReady ? 'Downloading the location database…' : 'No names in this range yet.' }));
@@ -527,12 +554,32 @@ function mapChart(fig, world, data) {
   // Keep the reader's zoom across redraws; the shape may have changed (full
   // screen, rotation), so re-derive the height from the width.
   mapView = mapAuto || !mapView ? fittedView() : clampView({ ...mapView, y: mapView.y + mapView.h / 2 - (mapView.w * R) / 2 }); // same centre
-  const pxPerUnit = () => (svg.getBoundingClientRect().width || fig.clientWidth || W) / mapView.w;
+  // The SVG's size, read once and again only after it resizes: reading it
+  // right after a viewBox change would make the browser lay the page out
+  // again on every frame of a pan.
+  let svgBox = null, rectNow = null;
+  // Where the SVG is on screen, read at most once a frame.
+  const svgRect = () => {
+    if (!rectNow) { rectNow = svg.getBoundingClientRect(); requestAnimationFrame(() => { rectNow = null; }); }
+    return rectNow;
+  };
+  const svgSize = () => {
+    if (!svgBox) { const r = svgRect(); svgBox = { w: r.width || fig.clientWidth || W, h: r.height }; }
+    return svgBox;
+  };
+  new ResizeObserver(() => { if (svgBox && svg.isConnected) { svgBox = null; queueBoard(); } }).observe(svg);
+  const pxPerUnit = () => svgSize().w / mapView.w;
   // The board: a fixed grid of discs over the whole map, lit where there's
   // land. The grid stays put while the map moves under it, like a sign.
   let boardRaf = 0;
   let movePulses = null, pulseT = 0, pulsesSet = false;
   const queueBoard = () => {
+    if (mgl) {
+      // Same mapping as the SVG's viewBox (preserveAspectRatio xMidYMid meet).
+      const { w: cw, h: ch } = svgSize(), v = mapView, k = Math.min(cw / v.w, ch / v.h);
+      mgl.setView((cw - v.w * k) / 2 - v.x * k, (ch - v.h * k) / 2 - v.y * k, k, cw, ch);
+      return;
+    }
     if (boardRaf) return;
     boardRaf = requestAnimationFrame(() => {
       boardRaf = 0;
@@ -559,15 +606,20 @@ function mapChart(fig, world, data) {
     svg.setAttribute('viewBox', `${v.x.toFixed(2)} ${v.y.toFixed(2)} ${v.w.toFixed(2)} ${v.h.toFixed(2)}`);
     const u = 1 / pxPerUnit(); // map units per screen px
     recluster();
-    for (const p of pts) p.el.setAttribute('r', (p.rpx * u).toFixed(3));
+    if (!mgl) for (const p of pts) p.el.setAttribute('r', (p.rpx * u).toFixed(3));
     for (const c of clusterTargets) {
-      c.ring.setAttribute('r', ((c.rpx + 2.5) * u).toFixed(3));
-      c.dot.setAttribute('r', (c.rpx * u).toFixed(3));
+      if (!mgl) {
+        c.ring.setAttribute('r', ((c.rpx + 2.5) * u).toFixed(3));
+        c.dot.setAttribute('r', (c.rpx * u).toFixed(3));
+      }
       c.label.setAttribute('font-size', ((c.members.length > 9 ? 7.5 : 8.5) * u).toFixed(3));
     }
+    if (mgl && marksDirty) updateMarks();
     if (homeEls) {
-      homeEls.dot.setAttribute('r', (2.5 * u).toFixed(3));
-      homeEls.halo.setAttribute('r', (5.5 * u).toFixed(3));
+      if (!mgl) {
+        homeEls.dot.setAttribute('r', (2.5 * u).toFixed(3));
+        homeEls.halo.setAttribute('r', (5.5 * u).toFixed(3));
+      }
       // "Home" goes where it covers the least of any place: beside, above or
       // below the dot, then a little farther out. Screen px from home.
       const spots = [[8, -6, 'start'], [-8, -6, 'end'], [0, -11, 'middle'], [0, 17, 'middle'],
@@ -593,6 +645,34 @@ function mapChart(fig, world, data) {
     svg.classList.toggle('free', !mapAuto || isFull); // drags move the map, not the page
     if (pinned) placeTip(pinned);
   }
+  // The dots WebGL draws, styled by the same CSS rules as the SVG circles
+  // they stand in for (hover included). Rebuilt when the groups or the
+  // hover change, not on every frame of a pan.
+  let marksDirty = true;
+  const markStyles = new Map();
+  function updateMarks() {
+    marksDirty = false;
+    const list = [];
+    const add = (el, x, y, r) => {
+      // A dot's look depends only on its classes and its group's, so each
+      // combination is read from the stylesheet once.
+      const key = el.getAttribute('class') + '|' + (el.parentNode.getAttribute('class') || '');
+      let st = markStyles.get(key);
+      if (!st) {
+        const cs = getComputedStyle(el);
+        const fill = cs.fill === 'none' ? null : mapglColor(cs.fill), rim = cs.stroke === 'none' ? null : mapglColor(cs.stroke);
+        if (fill) fill[3] *= parseFloat(cs.fillOpacity);
+        if (rim) rim[3] *= parseFloat(cs.strokeOpacity);
+        st = { fill, rim, w: rim ? parseFloat(cs.strokeWidth) || 0 : 0 };
+        markStyles.set(key, st);
+      }
+      list.push({ x, y, r, ...st });
+    };
+    for (const p of bySize) if (!p.el.classList.contains('clustered')) add(p.el, p.x, p.y, p.rpx);
+    for (const c of clusterTargets) { add(c.ring, c.x, c.y, c.rpx + 2.5); add(c.dot, c.x, c.y, c.rpx); }
+    if (homeEls) { add(homeEls.halo, hx, hy, 5.5); add(homeEls.dot, hx, hy, 2.5); }
+    mgl.setMarks(list);
+  }
   function setView(v) {
     mapAuto = false;
     mapView = clampView(v);
@@ -600,7 +680,7 @@ function mapChart(fig, world, data) {
   }
   // Zoom by factor around a point given in client px (default: centre).
   function zoomBy(factor, clientX, clientY) {
-    const r = svg.getBoundingClientRect();
+    const r = svgRect();
     const fx = clientX == null ? 0.5 : (clientX - r.left) / r.width;
     const fy = clientY == null ? 0.5 : (clientY - r.top) / r.height;
     const mx = mapView.x + fx * mapView.w, my = mapView.y + fy * mapView.h;
@@ -608,11 +688,11 @@ function mapChart(fig, world, data) {
     setView({ x: mx - fx * w, y: my - fy * hgt, w, h: hgt });
   }
   const toMap = (clientX, clientY) => {
-    const r = svg.getBoundingClientRect();
+    const r = svgRect();
     return [mapView.x + ((clientX - r.left) / r.width) * mapView.w, mapView.y + ((clientY - r.top) / r.height) * mapView.h];
   };
   const toClient = (x, y) => {
-    const r = svg.getBoundingClientRect();
+    const r = svgRect();
     return [r.left + ((x - mapView.x) / mapView.w) * r.width, r.top + ((y - mapView.y) / mapView.h) * r.height];
   };
 
@@ -651,6 +731,7 @@ function mapChart(fig, world, data) {
       groups.push(members);
     }
     clusterLayer.replaceChildren();
+    marksDirty = true;
     clusterTargets = [];
     targets = [];
     for (const m of groups) {
@@ -709,10 +790,11 @@ function mapChart(fig, world, data) {
     if (t.kind === 'place') t.p.el.classList.toggle('hover', on);
     else if (t.kind === 'cluster') t.g.classList.toggle('hover', on);
     else homeEls.dot.classList.toggle('hover', on);
+    if (mgl) updateMarks();
   }
   function placeTip(t) {
     const [cx, cy] = toClient(t.x, t.y);
-    const r = svg.getBoundingClientRect();
+    const r = svgRect();
     if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) { hideTip(); return; }
     if (t.kind === 'home') {
       showTip(cx, cy, 'Home', [home.city, home.cc].filter(Boolean).join(', ') || 'This network',
@@ -775,7 +857,7 @@ function mapChart(fig, world, data) {
       const dist = Math.hypot(a.x - b.x, a.y - b.y), mid = [(a.x + b.x) / 2, (a.y + b.y) / 2];
       if (gesture.dist > 0) zoomBy(dist / gesture.dist, mid[0], mid[1]);
       // Move with the fingers' midpoint.
-      const r = svg.getBoundingClientRect();
+      const r = svgRect();
       setView({ ...mapView, x: mapView.x - ((mid[0] - gesture.mid[0]) / r.width) * mapView.w, y: mapView.y - ((mid[1] - gesture.mid[1]) / r.height) * mapView.h });
       gesture.dist = dist; gesture.mid = mid;
       return;
@@ -790,7 +872,7 @@ function mapChart(fig, world, data) {
         gesture.kind = 'pan'; hover(null);
       }
       if (gesture.kind === 'pan') {
-        const r = svg.getBoundingClientRect();
+        const r = svgRect();
         setView({ ...gesture.view, x: gesture.view.x - ((e.clientX - ptr.x0) / r.width) * gesture.view.w, y: gesture.view.y - ((e.clientY - ptr.y0) / r.height) * gesture.view.h });
         svg.classList.add('panning');
       }
@@ -857,7 +939,7 @@ function mapChart(fig, world, data) {
   });
   svg.addEventListener('blur', () => { if (kbd >= 0) { pin(null); kbd = -1; } });
   mapChart.unpin = () => pin(null);
-  mapChart.reposition = () => { if (pinned) placeTip(pinned); };
+  mapChart.reposition = () => { rectNow = null; if (pinned) placeTip(pinned); }; // the page scrolled
   // Opens one name's place, zooming in until it stands apart from its
   // neighbours (or as far as the map goes). false if the name isn't placed.
   mapChart.focus = (domain) => {

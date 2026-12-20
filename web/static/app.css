@@ -515,6 +515,10 @@ html.map-open, html.map-open body { overflow: hidden; overscroll-behavior: none;
 
 /* Map: a board of discs under the SVG (land lit, sea dark). */
 .map-wrap { background: #0c0d10; }
+.map-gl { --sea: #16181c; --land: #3b3f48; --plate: #0c0d10; --pulse: #d6e6fd; position: absolute; left: 0; top: 0; pointer-events: none; }
+/* WebGL draws these; the SVG keeps the text and takes the pointer. */
+.map-wrap.gl .arcs, .map-wrap.gl .bubble, .map-wrap.gl .cluster-ring, .map-wrap.gl .cluster-dot,
+.map-wrap.gl .home-halo, .map-wrap.gl .home-dot { display: none; }
 .map-board { --sea: #16181c; --land: #3b3f48; position: absolute; left: 0; top: 0; pointer-events: none;
   image-rendering: pixelated; transform-origin: 0 0; }
 /* A plate with a round hole over each board pixel, so the pixels show as

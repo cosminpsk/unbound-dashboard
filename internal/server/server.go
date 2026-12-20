@@ -91,7 +91,7 @@ func versionedIndex(fsys fs.FS, etags map[string]string) []byte {
 		return nil
 	}
 	html := string(b)
-	for _, f := range []string{"app.js", "app.css", "board.js", "board.css"} {
+	for _, f := range []string{"mapgl.js", "app.js", "app.css", "board.js", "board.css"} {
 		if tag, ok := etags[f]; ok {
 			v := strings.Trim(tag, `"`)[:8]
 			html = strings.ReplaceAll(html, `"`+f+`"`, `"`+f+`?v=`+v+`"`)

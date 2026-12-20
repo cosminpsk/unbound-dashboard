@@ -100,6 +100,10 @@ h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; }
   width: 12px; height: 12px;
   background: radial-gradient(circle, var(--dot-lit) 1.3px, transparent 1.7px) 0 0 / 4px 4px;
 }
+.present.globe i { /* a small globe: a ring with a meridian */
+  border-radius: 50%; border: 1.5px solid var(--series);
+  background: linear-gradient(90deg, transparent calc(50% - 0.75px), var(--series) calc(50% - 0.75px), var(--series) calc(50% + 0.75px), transparent calc(50% + 0.75px));
+}
 
 /* ------------------------------------------------------------ filters */
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 16px; }

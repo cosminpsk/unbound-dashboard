@@ -120,9 +120,92 @@ function mapglColor(css, fallback = [0, 0, 0, 1]) {
   return [p[0] / 255, p[1] / 255, p[2] / 255, p.length > 3 ? p[3] : 1];
 }
 
+// ---- Shared with the three.js renderer (mapthree.js): instance data in
+// the layouts the shaders above read.
+const MAPGL_DISC = 13; // x, y, r, w, fill rgba, rim rgba, screen
+const MAPGL_ARC = 5;   // x0, y0, x1, y1, alpha
+const MAPGL_QUAD = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);   // strip order
+const MAPGL_RIBBON = new Float32Array([0, -1, 1, -1, 0, 1, 1, 1]);
+// arcs: [{ x0, y0, cx, cy, x1, y1, alpha }] (quadratic curves, map units)
+function mapglArcData(arcs) {
+  const N = 48, d = new Float32Array(arcs.length * N * MAPGL_ARC);
+  let i = 0;
+  for (const a of arcs) {
+    let px = a.x0, py = a.y0;
+    for (let j = 1; j <= N; j++) {
+      const t = j / N, u = 1 - t;
+      const x = u * u * a.x0 + 2 * u * t * a.cx + t * t * a.x1, y = u * u * a.y0 + 2 * u * t * a.cy + t * t * a.y1;
+      d.set([px, py, x, y, a.alpha], i * MAPGL_ARC); i++;
+      px = x; py = y;
+    }
+  }
+  return { data: d, n: i };
+}
+// marks: [{ x, y (map units), r, w (css px), fill, rim ([r,g,b,a] straight) }]
+function mapglMarkData(list) {
+  const d = new Float32Array(list.length * MAPGL_DISC);
+  list.forEach((m, i) => {
+    const f = m.fill || [0, 0, 0, 0], s = m.rim || [0, 0, 0, 0];
+    d.set([m.x, m.y, m.r, m.w || 0, f[0] * f[3], f[1] * f[3], f[2] * f[3], f[3], s[0] * s[3], s[1] * s[3], s[2] * s[3], s[3], 0], i * MAPGL_DISC);
+  });
+  return d;
+}
+// Top-left of the disc grid, centred in the canvas (css px).
+function mapglGrid(cw, ch, pitch) {
+  const cols = Math.ceil(cw / pitch), rows = Math.ceil(ch / pitch);
+  return { gx: Math.floor((cw - cols * pitch) / 2), gy: Math.floor((ch - rows * pitch) / 2) };
+}
+// Pulses: each lights the board disc under it and the two behind it, in
+// its device's colour (pl.rgb, else fallback). Brightest light wins where
+// trails cross. Writes lit discs into out.data (grown as needed); returns
+// how many.
+const mapglFade = (t) => (t < 0.12 ? t / 0.12 : t > 0.8 ? (1 - t) / 0.2 : 1);
+function mapglAt(pl, dist) {
+  const { lut } = pl;
+  let j = 1;
+  while (j < lut.length / 3 - 1 && lut[j * 3 + 2] < dist) j++;
+  const l0 = lut[(j - 1) * 3 + 2], l1 = lut[j * 3 + 2], f = l1 > l0 ? (dist - l0) / (l1 - l0) : 0;
+  return [lut[(j - 1) * 3] + (lut[j * 3] - lut[(j - 1) * 3]) * f, lut[(j - 1) * 3 + 1] + (lut[j * 3 + 1] - lut[(j - 1) * 3 + 1]) * f];
+}
+function mapglLit(pulses, view, pitch, cw, ch, now, fallback, cells, out) {
+  cells.clear();
+  if (!pulses.length) return 0;
+  const { gx, gy } = mapglGrid(cw, ch, pitch), step = pitch / view.k; // one disc, in map units
+  for (const pl of pulses) {
+    const t = ((now + pl.off) % pl.dur) / pl.dur, head = mapglFade(t) * 0.95;
+    for (let j = 0; j < 3; j++) {
+      const s = t * pl.len - j * step;
+      if (s < 0) break;
+      const [x, y] = mapglAt(pl, s);
+      const cx = Math.floor((view.ox + x * view.k - gx) / pitch), cy = Math.floor((view.oy + y * view.k - gy) / pitch);
+      if (cx < 0 || cy < 0 || cx * pitch + gx > cw || cy * pitch + gy > ch) continue;
+      const key = cy * 4096 + cx, v = head * (j === 0 ? 1 : j === 1 ? 0.5 : 0.22);
+      const was = cells.get(key);
+      if (!was || v > was.v) cells.set(key, { v, c: pl.rgb || fallback });
+    }
+  }
+  const n = cells.size;
+  if (out.data.length < n * MAPGL_DISC) out.data = new Float32Array(Math.max(64, n * 2) * MAPGL_DISC);
+  const d = out.data, r = pitch * 0.36;
+  let i = 0;
+  for (const [key, { v, c }] of cells) {
+    const cx = key % 4096, cy = (key - cx) / 4096;
+    d.set([gx + (cx + 0.5) * pitch, gy + (cy + 0.5) * pitch, r, 0, c[0] * v, c[1] * v, c[2] * v, v, 0, 0, 0, 0, 1], i * MAPGL_DISC);
+    i++;
+  }
+  return n;
+}
+// The land mask as one byte per pixel, for a texture.
+function mapglMaskBytes(mask) {
+  const bytes = new Uint8Array(mask.bits.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = mask.bits[i] ? 255 : 0;
+  return bytes;
+}
+
 function createMapGL(canvas, mask) {
   const force = localStorage.getItem('mapGL') === 'force';
   if (localStorage.getItem('mapGL') === 'off') return null;
+  const DISC = MAPGL_DISC;
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false,
     premultipliedAlpha: true, failIfMajorPerformanceCaveat: !force });
   if (!gl) return null;
@@ -156,15 +239,13 @@ function createMapGL(canvas, mask) {
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  const bytes = new Uint8Array(mask.bits.length);
-  for (let i = 0; i < bytes.length; i++) bytes[i] = mask.bits[i] ? 255 : 0;
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, mask.MW, mask.MH, 0, gl.RED, gl.UNSIGNED_BYTE, bytes);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, mask.MW, mask.MH, 0, gl.RED, gl.UNSIGNED_BYTE, mapglMaskBytes(mask));
   for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
     [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
 
   const buffer = (data, usage = gl.STATIC_DRAW) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, usage); return b; };
-  const quad = buffer(new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]));
-  const ribbon = buffer(new Float32Array([0, -1, 1, -1, 0, 1, 1, 1]));
+  const quad = buffer(MAPGL_QUAD);
+  const ribbon = buffer(MAPGL_RIBBON);
 
   // Vertex arrays.
   const boardVA = gl.createVertexArray();
@@ -174,7 +255,6 @@ function createMapGL(canvas, mask) {
   gl.vertexAttribPointer(board.a.aPos, 2, gl.FLOAT, false, 0, 0);
 
   // Disc instances: x, y, r, w, fill rgba, rim rgba, screen = 13 floats.
-  const DISC = 13;
   const discLayer = () => {
     const va = gl.createVertexArray(), buf = gl.createBuffer();
     gl.bindVertexArray(va);
@@ -221,52 +301,15 @@ function createMapGL(canvas, mask) {
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // premultiplied
 
-  // Pulses: each lights the board disc under it and the two behind it, in
-  // its device's colour (pl.rgb). Brightest light wins where trails cross.
-  const fade = (t) => (t < 0.12 ? t / 0.12 : t > 0.8 ? (1 - t) / 0.2 : 1);
-  function at(pl, dist) {
-    const { lut } = pl;
-    let j = 1;
-    while (j < lut.length / 3 - 1 && lut[j * 3 + 2] < dist) j++;
-    const l0 = lut[(j - 1) * 3 + 2], l1 = lut[j * 3 + 2], f = l1 > l0 ? (dist - l0) / (l1 - l0) : 0;
-    return [lut[(j - 1) * 3] + (lut[j * 3] - lut[(j - 1) * 3]) * f, lut[(j - 1) * 3 + 1] + (lut[j * 3 + 1] - lut[(j - 1) * 3 + 1]) * f];
-  }
   const litCells = new Map();
   function placePulses(now) {
-    litCells.clear();
-    if (!pulses.length) return 0;
-    const { gx, gy } = grid(), step = pitch / view.k; // one disc, in map units
-    for (const pl of pulses) {
-      const t = ((now + pl.off) % pl.dur) / pl.dur, head = fade(t) * 0.95;
-      for (let j = 0; j < 3; j++) {
-        const s = t * pl.len - j * step;
-        if (s < 0) break;
-        const [x, y] = at(pl, s);
-        const cx = Math.floor((view.ox + x * view.k - gx) / pitch), cy = Math.floor((view.oy + y * view.k - gy) / pitch);
-        if (cx < 0 || cy < 0 || cx * pitch + gx > cw || cy * pitch + gy > ch) continue;
-        const key = cy * 4096 + cx, v = head * (j === 0 ? 1 : j === 1 ? 0.5 : 0.22);
-        const was = litCells.get(key);
-        if (!was || v > was.v) litCells.set(key, { v, c: pl.rgb || PULSE });
-      }
+    const n = mapglLit(pulses, view, pitch, cw, ch, now, PULSE, litCells, lit);
+    if (n) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, lit.buf);
+      gl.bufferData(gl.ARRAY_BUFFER, lit.data.subarray(0, n * DISC), gl.STREAM_DRAW);
     }
-    const n = litCells.size;
-    if (lit.data.length < n * DISC) lit.data = new Float32Array(Math.max(64, n * 2) * DISC);
-    const d = lit.data, r = pitch * 0.36;
-    let i = 0;
-    for (const [key, { v, c }] of litCells) {
-      const cx = key % 4096, cy = (key - cx) / 4096;
-      d.set([gx + (cx + 0.5) * pitch, gy + (cy + 0.5) * pitch, r, 0,
-        c[0] * v, c[1] * v, c[2] * v, v, 0, 0, 0, 0, 1], i * DISC);
-      i++;
-    }
-    gl.bindBuffer(gl.ARRAY_BUFFER, lit.buf);
-    gl.bufferData(gl.ARRAY_BUFFER, d.subarray(0, n * DISC), gl.STREAM_DRAW);
     return n;
   }
-  const grid = () => {
-    const cols = Math.ceil(cw / pitch), rows = Math.ceil(ch / pitch);
-    return { gx: Math.floor((cw - cols * pitch) / 2), gy: Math.floor((ch - rows * pitch) / 2) };
-  };
 
   function draw(now) {
     raf = 0;
@@ -274,7 +317,7 @@ function createMapGL(canvas, mask) {
     const W = Math.round(cw * dpr), H = Math.round(ch * dpr);
     if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
     gl.viewport(0, 0, W, H);
-    const { gx, gy } = grid();
+    const { gx, gy } = mapglGrid(cw, ch, pitch);
 
     gl.useProgram(board.p);
     gl.bindVertexArray(boardVA);
@@ -344,33 +387,18 @@ function createMapGL(canvas, mask) {
     setPitch(p) { pitch = p; redraw(); },
     // arcs: [{ x0, y0, cx, cy, x1, y1, alpha }] (quadratic curves, map units)
     setArcs(arcs, color, width) {
-      const N = 48, d = new Float32Array(arcs.length * N * 5);
-      let i = 0;
-      for (const a of arcs) {
-        let px = a.x0, py = a.y0;
-        for (let j = 1; j <= N; j++) {
-          const t = j / N, u = 1 - t;
-          const x = u * u * a.x0 + 2 * u * t * a.cx + t * t * a.x1, y = u * u * a.y0 + 2 * u * t * a.cy + t * t * a.y1;
-          d.set([px, py, x, y, a.alpha], i * 5); i++;
-          px = x; py = y;
-        }
-      }
+      const { data, n } = mapglArcData(arcs);
       gl.bindBuffer(gl.ARRAY_BUFFER, arcBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
-      arcN = i;
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      arcN = n;
       if (color) arcColor = color;
       if (width) arcWidth = width;
       redraw();
     },
     // marks: [{ x, y (map units), r, w (css px), fill, rim ([r,g,b,a] straight) }]
     setMarks(list) {
-      const d = new Float32Array(list.length * DISC);
-      list.forEach((m, i) => {
-        const f = m.fill || [0, 0, 0, 0], s = m.rim || [0, 0, 0, 0];
-        d.set([m.x, m.y, m.r, m.w || 0, f[0] * f[3], f[1] * f[3], f[2] * f[3], f[3], s[0] * s[3], s[1] * s[3], s[2] * s[3], s[3], 0], i * DISC);
-      });
       gl.bindBuffer(gl.ARRAY_BUFFER, marks.buf);
-      gl.bufferData(gl.ARRAY_BUFFER, d, gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, mapglMarkData(list), gl.DYNAMIC_DRAW);
       marks.n = list.length;
       redraw();
     },

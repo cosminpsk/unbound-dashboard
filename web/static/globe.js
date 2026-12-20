@@ -1,0 +1,610 @@
+// The globe: where DNS requests go, on a sphere of dots that turns by
+// itself. Lines rise from home to each place names resolved to; pulses in
+// each device's colour run along them. Drag to turn, scroll or pinch to
+// zoom, hover or tap a place for its details.
+import {
+  WebGLRenderer, Scene, PerspectiveCamera, Group, Mesh, Points, LineSegments, SphereGeometry, BufferGeometry,
+  Float32BufferAttribute, BufferAttribute, ShaderMaterial, MeshBasicMaterial, Color, Vector3, AdditiveBlending,
+  BackSide, OrbitControls,
+} from './vendor/three.min.js';
+
+const $ = (id) => document.getElementById(id);
+const RANGES = ['1h', '24h', '7d', '30d'];
+const RANGE_TEXT = { '1h': 'the last hour', '24h': 'the last 24 hours', '7d': 'the last 7 days', '30d': 'the last 30 days' };
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const full = new Intl.NumberFormat('en-US');
+
+const state = {
+  range: RANGES.includes(localStorage.getItem('range')) ? localStorage.getItem('range') : '24h', // shared with the dashboard
+  filter: ['all', 'allowed', 'blocked'].includes(localStorage.getItem('globeFilter')) ? localStorage.getItem('globeFilter') : 'all',
+  client: '',
+  data: null,
+  world: null,
+};
+
+// ------------------------------------------------------------ helpers
+const css = getComputedStyle(document.documentElement);
+const cssColor = (name) => new Color(css.getPropertyValue(name).trim());
+const COLORS = {
+  allowed: cssColor('--series'), blocked: cssColor('--blocked'), home: cssColor('--home'),
+  slots: [cssColor('--device-other'), cssColor('--device-1'), cssColor('--device-2')],
+};
+// lat/lon in degrees → a point on the unit sphere (lon 0 faces +z).
+function toVec(lat, lon, r = 1, out = new Vector3()) {
+  const la = (lat * Math.PI) / 180, lo = (lon * Math.PI) / 180;
+  return out.set(r * Math.cos(la) * Math.sin(lo), r * Math.sin(la), r * Math.cos(la) * Math.cos(lo));
+}
+function placeName(l) {
+  const parts = [l.city || l.region, l.country].filter(Boolean);
+  return parts.length ? parts.join(', ') : 'Unknown place';
+}
+// The two busiest devices get their own colour, the rest share one: the
+// same rule as the dashboard's map, so a device has one colour everywhere.
+function deviceSlot(devices, ip) {
+  const i = (devices || []).findIndex((d) => d.ip === ip);
+  return i >= 0 && i < 2 ? i + 1 : 0;
+}
+function deviceName(ip) {
+  const d = (state.data && state.data.devices || []).find((x) => x.ip === ip);
+  return (d && d.name) || ip;
+}
+
+// Equal Earth, as world.json's outline is drawn: to test whether a point
+// on the globe is land.
+function equalEarth(lon, lat) {
+  const A1 = 1.340264, A2 = -0.081106, A3 = 0.000893, A4 = 0.003796, M = Math.sqrt(3) / 2;
+  const l = (lon * Math.PI) / 180, p = (lat * Math.PI) / 180;
+  const t = Math.asin(M * Math.sin(p)), t2 = t * t, t6 = t2 * t2 * t2;
+  return [(l * Math.cos(t)) / (M * (A1 + 3 * A2 * t2 + t6 * (7 * A3 + 9 * A4 * t2))), t * (A1 + A2 * t2 + t6 * (A3 + A4 * t2))];
+}
+function landTest(world) {
+  const MW = 2400, MH = Math.round((MW * world.h) / world.w);
+  const c = document.createElement('canvas');
+  c.width = MW; c.height = MH;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.scale(MW / world.w, MH / world.h);
+  g.fill(new Path2D(world.d));
+  const px = g.getImageData(0, 0, MW, MH).data, f = world.frame;
+  return (lat, lon) => {
+    if (lat < f.minLat) return lat < -60; // below the outline's edge: Antarctica
+    const [x, y] = equalEarth(lon, lat);
+    const ix = Math.floor((((x + f.xMax) * f.scale) / world.w) * MW), iy = Math.floor((((f.yTop - y) * f.scale) / world.h) * MH);
+    return ix >= 0 && iy >= 0 && ix < MW && iy < MH && px[(iy * MW + ix) * 4 + 3] > 96;
+  };
+}
+
+// ------------------------------------------------------------ scene
+const canvas = $('globe');
+let renderer;
+try {
+  renderer = new WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
+} catch (e) {
+  console.warn('globe: no WebGL', e);
+  $('fallback').hidden = false;
+  throw e;
+}
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setClearColor(0x0a0b0d, 1);
+const scene = new Scene();
+const camera = new PerspectiveCamera(40, 1, 0.1, 50);
+camera.position.set(0, 0.6, 3.4);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.enablePan = false;
+controls.minDistance = 1.35;
+controls.maxDistance = 6;
+controls.rotateSpeed = 0.5;
+controls.zoomSpeed = 0.8;
+controls.autoRotate = !reducedMotion.matches;
+controls.autoRotateSpeed = 0.35;
+const globe = new Group();
+scene.add(globe);
+
+// The body: a dark sphere that hides the far side's dots and lines.
+globe.add(new Mesh(new SphereGeometry(0.995, 96, 64), new MeshBasicMaterial({ color: 0x0c0d10 })));
+
+// A faint rim of light around the edge.
+const atmosphere = new Mesh(new SphereGeometry(1.12, 64, 48), new ShaderMaterial({
+  side: BackSide, transparent: true, depthWrite: false, blending: AdditiveBlending,
+  uniforms: { uColor: { value: new Color(0x5b9df5) } },
+  vertexShader: `varying vec3 vN; varying vec3 vV;
+    void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `uniform vec3 uColor; varying vec3 vN; varying vec3 vV;
+    // Back faces of a slightly bigger sphere: brightest next to the globe,
+    // fading to nothing at the outer edge.
+    void main() { float f = pow(smoothstep(0.0, 0.5, -dot(vN, vV)), 2.0); gl_FragColor = vec4(uColor * f * 0.3, 1.0); }`,
+}));
+scene.add(atmosphere);
+
+// Dots: a near-even grid of latitude rows, land lit and sea dim, like
+// the dashboard's flip-dot map wrapped round a ball.
+const DOT_STEP = 0.95; // degrees between dots
+const dotUniforms = { uScale: { value: 1 }, uSize: { value: 0.0105 } };
+const dotsMat = new ShaderMaterial({
+  transparent: true, depthWrite: false, uniforms: dotUniforms,
+  vertexShader: `attribute float aLand; uniform float uScale, uSize; varying float vLand; varying float vFacing;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vec3 n = normalize(normalMatrix * position);
+      vFacing = dot(n, normalize(-mv.xyz));
+      vLand = aLand;
+      gl_PointSize = uSize * uScale / -mv.z;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `varying float vLand; varying float vFacing;
+    void main() {
+      if (vFacing < 0.0) discard;
+      vec2 p = gl_PointCoord * 2.0 - 1.0;
+      float d = length(p);
+      float a = 1.0 - smoothstep(0.62, 0.82, d);
+      if (a <= 0.0) discard;
+      vec3 sea = vec3(0.085, 0.092, 0.11), land = vec3(0.30, 0.32, 0.37);
+      float limb = smoothstep(0.0, 0.35, vFacing);
+      gl_FragColor = vec4(mix(sea, land, vLand), a * mix(0.35, 1.0, limb));
+    }`,
+});
+let dots = null;
+function buildDots(world) {
+  const isLand = landTest(world);
+  const pos = [], land = [];
+  const v = new Vector3();
+  for (let lat = -84; lat <= 84; lat += DOT_STEP) {
+    const n = Math.max(1, Math.round((360 * Math.cos((lat * Math.PI) / 180)) / DOT_STEP));
+    for (let i = 0; i < n; i++) {
+      const lon = -180 + (i + (Math.round(lat / DOT_STEP) % 2 ? 0.5 : 0)) * (360 / n);
+      toVec(lat, lon, 1.001, v);
+      pos.push(v.x, v.y, v.z);
+      land.push(isLand(lat, lon) ? 1 : 0);
+    }
+  }
+  const g = new BufferGeometry();
+  g.setAttribute('position', new Float32BufferAttribute(pos, 3));
+  g.setAttribute('aLand', new Float32BufferAttribute(land, 1));
+  dots = new Points(g, dotsMat);
+  globe.add(dots);
+}
+
+// Places and home: round markers that keep their size on screen.
+const markUniforms = { uDpr: { value: 1 }, uTime: { value: 0 } };
+const marksMat = new ShaderMaterial({
+  transparent: true, depthWrite: false, uniforms: markUniforms,
+  vertexShader: `attribute vec3 aColor; attribute float aSize; attribute float aRing; attribute float aFlash;
+    uniform float uDpr; varying vec3 vColor; varying float vRing; varying float vFacing; varying float vFlash; varying float vSize;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vFacing = dot(normalize(normalMatrix * position), normalize(-mv.xyz));
+      vColor = aColor; vRing = aRing; vFlash = aFlash;
+      vSize = aSize * (1.0 + aRing * 2.6 + aFlash * 1.5) * uDpr;
+      gl_PointSize = vSize;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `uniform float uTime; varying vec3 vColor; varying float vRing; varying float vFacing; varying float vFlash; varying float vSize;
+    void main() {
+      if (vFacing < 0.05) discard;
+      vec2 p = gl_PointCoord * 2.0 - 1.0;
+      float d = length(p);
+      float aa = 2.0 / vSize;
+      float scale = 1.0 + vRing * 2.6 + vFlash * 1.5;
+      float core = 1.0 - smoothstep(1.0 / scale - aa, 1.0 / scale, d);
+      float a = core;
+      vec3 c = vColor;
+      if (vRing > 0.5) { // home: a ripple going out
+        float t = fract(uTime * 0.6);
+        float r = mix(1.0 / scale, 1.0, t);
+        a = max(core, (1.0 - smoothstep(0.0, aa * 2.0, abs(d - r))) * (1.0 - t) * 0.8);
+      }
+      if (vFlash > 0.0) a = max(a, (1.0 - smoothstep(0.0, 1.0, d)) * vFlash * 0.7);
+      float limb = smoothstep(0.05, 0.3, vFacing);
+      if (a * limb <= 0.0) discard;
+      gl_FragColor = vec4(c, a * limb);
+    }`,
+});
+let marks = null, flashAttr = null;
+
+// Arcs: great circles from home, lifted off the ground in the middle.
+const arcMat = new ShaderMaterial({
+  transparent: true, depthWrite: false, blending: AdditiveBlending,
+  uniforms: { uColor: { value: COLORS.allowed } },
+  vertexShader: `attribute float aAlpha; varying float vAlpha; void main() { vAlpha = aAlpha; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `uniform vec3 uColor; varying float vAlpha; void main() { gl_FragColor = vec4(uColor * vAlpha, 1.0); }`,
+});
+let arcs = null;
+
+// Pulses: a bright head and a fading tail, in the sender's colour.
+const TRAIL = 6;
+const pulseMat = new ShaderMaterial({
+  transparent: true, depthWrite: false, blending: AdditiveBlending, uniforms: { uDpr: markUniforms.uDpr },
+  vertexShader: `attribute vec3 aColor; attribute float aSize; uniform float uDpr; varying vec3 vColor;
+    void main() { vColor = aColor; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_PointSize = aSize * uDpr; gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: `varying vec3 vColor;
+    void main() { vec2 p = gl_PointCoord * 2.0 - 1.0; float d = length(p); float a = 1.0 - smoothstep(0.2, 1.0, d); if (a <= 0.0) discard; gl_FragColor = vec4(vColor * a, 1.0); }`,
+});
+let pulses = [], pulsePoints = null;
+
+const ARC_SEGS = 64;
+function arcPath(a, b) {
+  // a, b: unit vectors. Points along the great circle, raised by a sine.
+  const angle = a.angleTo(b);
+  const lift = 0.04 + 0.32 * (angle / Math.PI);
+  const pts = [], sinA = Math.sin(angle) || 1;
+  for (let i = 0; i <= ARC_SEGS; i++) {
+    const t = i / ARC_SEGS;
+    const wa = Math.sin((1 - t) * angle) / sinA, wb = Math.sin(t * angle) / sinA;
+    const p = angle < 1e-4 ? a.clone() : a.clone().multiplyScalar(wa).addScaledVector(b, wb);
+    pts.push(p.normalize().multiplyScalar(1.002 + Math.sin(Math.PI * t) * lift));
+  }
+  return { pts, angle };
+}
+
+function clearData() {
+  for (const o of [marks, arcs, pulsePoints]) if (o) { globe.remove(o); o.geometry.dispose(); }
+  marks = arcs = pulsePoints = null;
+  pulses = [];
+}
+
+let places = []; // [{ l, v (Vector3 on the surface), size, kind }]
+function buildData(data) {
+  clearData();
+  const locs = (data && data.locations) || [];
+  const home = data && data.home;
+  const max = Math.max(1, ...locs.map((l) => l.domains));
+  places = locs.map((l) => ({ l, v: toVec(l.lat, l.lon, 1.004), size: 3.5 + 6 * Math.sqrt(l.domains / max), kind: l.kind }));
+
+  // Markers: places (big under small), then home on top.
+  const sorted = [...places].sort((a, b) => b.size - a.size);
+  const n = sorted.length + (home ? 1 : 0);
+  const pos = new Float32Array(n * 3), col = new Float32Array(n * 3), size = new Float32Array(n), ring = new Float32Array(n), flash = new Float32Array(n);
+  sorted.forEach((p, i) => {
+    p.index = i;
+    pos.set([p.v.x, p.v.y, p.v.z], i * 3);
+    const c = p.kind === 'blocked' ? COLORS.blocked : COLORS.allowed;
+    col.set([c.r, c.g, c.b], i * 3);
+    size[i] = p.size;
+  });
+  let homeV = null;
+  if (home) {
+    homeV = toVec(home.lat, home.lon, 1.005);
+    const i = n - 1;
+    pos.set([homeV.x, homeV.y, homeV.z], i * 3);
+    col.set([COLORS.home.r, COLORS.home.g, COLORS.home.b], i * 3);
+    size[i] = 6; ring[i] = 1;
+  }
+  const mg = new BufferGeometry();
+  mg.setAttribute('position', new BufferAttribute(pos, 3));
+  mg.setAttribute('aColor', new BufferAttribute(col, 3));
+  mg.setAttribute('aSize', new BufferAttribute(size, 1));
+  mg.setAttribute('aRing', new BufferAttribute(ring, 1));
+  flashAttr = new BufferAttribute(flash, 1);
+  mg.setAttribute('aFlash', flashAttr);
+  marks = new Points(mg, marksMat);
+  marks.renderOrder = 3;
+  globe.add(marks);
+
+  // Arcs and pulses: the busiest allowed places (blocked names never left).
+  if (homeV) {
+    const from = homeV.clone().normalize();
+    const targets = places.filter((p) => p.kind !== 'blocked').slice(0, 60);
+    const linePos = [], lineAlpha = [];
+    targets.forEach((p, i) => {
+      const to = p.v.clone().normalize();
+      if (from.angleTo(to) < 0.002) return;
+      const { pts, angle } = arcPath(from, to);
+      const alpha = 0.18 + 0.5 * Math.sqrt(p.l.domains / max);
+      for (let j = 0; j < pts.length - 1; j++) {
+        linePos.push(pts[j].x, pts[j].y, pts[j].z, pts[j + 1].x, pts[j + 1].y, pts[j + 1].z);
+        const e = (k) => alpha * Math.min(1, Math.min(k, ARC_SEGS - k) / 6 + 0.35); // softer at the ends
+        lineAlpha.push(e(j), e(j + 1));
+      }
+      if (reducedMotion.matches) return;
+      // One pulse per device group that asked for names here.
+      const slots = [];
+      for (const d of p.l.devices || []) { const s = deviceSlot(data.devices, d.ip); if (!slots.includes(s)) slots.push(s); }
+      if (!slots.length) slots.push(-1);
+      const dur = 1600 + 2600 * (angle / Math.PI);
+      slots.slice(0, 3).forEach((s, k, all) => pulses.push({ pts, dur, off: (i * 0.37 + k / all.length) * dur, slot: s, place: p, last: 0 }));
+    });
+    const ag = new BufferGeometry();
+    ag.setAttribute('position', new Float32BufferAttribute(linePos, 3));
+    ag.setAttribute('aAlpha', new Float32BufferAttribute(lineAlpha, 1));
+    arcs = new LineSegments(ag, arcMat);
+    arcs.renderOrder = 1;
+    globe.add(arcs);
+
+    const pg = new BufferGeometry();
+    const m = pulses.length * TRAIL;
+    pg.setAttribute('position', new BufferAttribute(new Float32Array(m * 3), 3));
+    const pc = new Float32Array(m * 3), ps = new Float32Array(m);
+    pulses.forEach((pl, i) => {
+      const c = pl.slot < 0 ? new Color(0xd6e6fd) : COLORS.slots[pl.slot];
+      for (let k = 0; k < TRAIL; k++) {
+        const f = 1 - k / TRAIL;
+        pc.set([c.r * f, c.g * f, c.b * f], (i * TRAIL + k) * 3);
+        ps[i * TRAIL + k] = 7 * (0.45 + 0.55 * f);
+      }
+    });
+    pg.setAttribute('aColor', new BufferAttribute(pc, 3));
+    pg.setAttribute('aSize', new BufferAttribute(ps, 1));
+    pulsePoints = new Points(pg, pulseMat);
+    pulsePoints.frustumCulled = false;
+    pulsePoints.renderOrder = 2;
+    globe.add(pulsePoints);
+  }
+}
+
+// Moves the pulses; a place flashes when one lands.
+const tmp = new Vector3();
+function stepPulses(now) {
+  if (!pulsePoints) return;
+  const pos = pulsePoints.geometry.attributes.position.array;
+  const flash = flashAttr.array;
+  for (let i = 0; i < flash.length; i++) flash[i] *= 0.92;
+  pulses.forEach((pl, i) => {
+    const t = ((now + pl.off) % pl.dur) / pl.dur;
+    if (t < pl.last) flash[pl.place.index] = 1; // arrived
+    pl.last = t;
+    for (let k = 0; k < TRAIL; k++) {
+      const tk = Math.max(0, t - k * 0.012);
+      const x = tk * ARC_SEGS, j = Math.min(ARC_SEGS - 1, Math.floor(x)), f = x - j;
+      tmp.copy(pl.pts[j]).lerp(pl.pts[j + 1], f);
+      // Fade in leaving home, out on arrival.
+      const vis = Math.min(1, t / 0.06, (1 - t) / 0.06);
+      if (vis < 0.05) tmp.set(0, 0, 0);
+      pos.set([tmp.x, tmp.y, tmp.z], (i * TRAIL + k) * 3);
+    }
+  });
+  pulsePoints.geometry.attributes.position.needsUpdate = true;
+  flashAttr.needsUpdate = true;
+}
+
+// ------------------------------------------------------------ view
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  // Keep the globe a good size on narrow, tall screens.
+  camera.fov = w < h ? 55 : 40;
+  camera.updateProjectionMatrix();
+  dotUniforms.uScale.value = (h * dpr) / (2 * Math.tan((camera.fov * Math.PI) / 360));
+  markUniforms.uDpr.value = dpr;
+  wake();
+}
+window.addEventListener('resize', resize);
+
+// Turn the camera to look at a lat/lon, keeping its distance.
+let fly = null;
+function flyTo(lat, lon, dist) {
+  const d = dist || camera.position.length();
+  const to = toVec(Math.max(-60, Math.min(70, lat)), lon, 1).multiplyScalar(d);
+  fly = { from: camera.position.clone(), to, t0: performance.now(), ms: reducedMotion.matches ? 1 : 1100 };
+  pauseSpin(6000);
+  wake();
+}
+function homeView() {
+  const home = state.data && state.data.home;
+  if (home) flyTo(home.lat - 10, home.lon + 25, 3.2);
+  else flyTo(25, 0, 3.4);
+}
+
+// Turning by itself: on unless the reader turned it off; it pauses while
+// they handle the globe and picks up again a few seconds later.
+let spinOn = !reducedMotion.matches, spinPausedUntil = 0;
+function pauseSpin(ms) { spinPausedUntil = performance.now() + ms; }
+function setSpin(on) {
+  spinOn = on;
+  $('spin').setAttribute('aria-pressed', String(on));
+  wake();
+}
+controls.addEventListener('start', () => { pauseSpin(1e9); canvas.classList.add('dragging'); fly = null; hideTip(); });
+controls.addEventListener('end', () => { pauseSpin(5000); canvas.classList.remove('dragging'); });
+controls.addEventListener('change', wake);
+
+// ------------------------------------------------------------ hover & tooltip
+const tip = $('tip');
+let hovered = null, pinned = null, pointer = null;
+function nearestPlace(x, y) {
+  const r = canvas.getBoundingClientRect(), camDir = camera.position.clone().normalize();
+  let best = null, bestD = 14;
+  for (const p of places) {
+    if (p.v.clone().normalize().dot(camDir) < 0.15) continue; // the far side
+    tmp.copy(p.v).project(camera);
+    const sx = r.left + ((tmp.x + 1) / 2) * r.width, sy = r.top + ((1 - tmp.y) / 2) * r.height;
+    const d = Math.hypot(sx - x, sy - y) - p.size / 2;
+    if (d < bestD) { bestD = d; best = p; }
+  }
+  return best;
+}
+function showTip(p, x, y) {
+  const l = p.l, blocked = l.kind === 'blocked';
+  tip.replaceChildren();
+  const b = document.createElement('b');
+  b.textContent = placeName(l);
+  const k = document.createElement('div');
+  k.className = blocked ? 'k blocked' : 'k';
+  k.textContent = `${blocked ? 'Blocked · would have gone here · ' : ''}${full.format(l.domains)} ${l.domains === 1 ? 'name' : 'names'}${l.requests ? ` · ${full.format(l.requests)} requests` : ''}`;
+  tip.append(b, k);
+  if (l.devices && l.devices.length) {
+    const ul = document.createElement('ul');
+    for (const d of l.devices.slice(0, 4)) {
+      const li = document.createElement('li'), i = document.createElement('i');
+      const c = COLORS.slots[deviceSlot(state.data.devices, d.ip)];
+      i.style.setProperty('background', `#${c.getHexString()}`);
+      li.append(i, `${deviceName(d.ip)} · ${full.format(d.n)}`);
+      ul.append(li);
+    }
+    tip.append(ul);
+  }
+  if (l.examples && l.examples.length) {
+    const ex = document.createElement('div');
+    ex.className = 'ex';
+    ex.textContent = l.examples.slice(0, 4).join(', ') + (l.domains > 4 ? ` +${full.format(l.domains - 4)} more` : '');
+    tip.append(ex);
+  }
+  tip.hidden = false;
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  tip.style.setProperty('left', `${Math.min(window.innerWidth - tw - 8, Math.max(8, x + 14))}px`);
+  tip.style.setProperty('top', `${Math.min(window.innerHeight - th - 8, Math.max(8, y + 14))}px`);
+}
+function hideTip() { tip.hidden = true; }
+canvas.addEventListener('pointermove', (e) => {
+  if (e.buttons) return;
+  pointer = { x: e.clientX, y: e.clientY };
+  const p = nearestPlace(e.clientX, e.clientY);
+  canvas.classList.toggle('over-place', !!p);
+  if (pinned) return;
+  hovered = p;
+  if (p) { showTip(p, e.clientX, e.clientY); pauseSpin(1e9); } else { hideTip(); if (spinPausedUntil > performance.now() + 1e8) pauseSpin(1500); }
+});
+canvas.addEventListener('pointerleave', () => { if (!pinned) { hideTip(); hovered = null; pauseSpin(1500); } });
+let downAt = null;
+canvas.addEventListener('pointerdown', (e) => { downAt = { x: e.clientX, y: e.clientY }; });
+canvas.addEventListener('pointerup', (e) => {
+  if (!downAt || Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 5) return; // a drag, not a tap
+  const p = nearestPlace(e.clientX, e.clientY);
+  pinned = p && p !== pinned ? p : null;
+  if (pinned) { showTip(pinned, e.clientX, e.clientY); pauseSpin(1e9); } else { hideTip(); pauseSpin(3000); }
+});
+
+// ------------------------------------------------------------ HUD
+function fillHud() {
+  const d = state.data;
+  for (const b of $('range').querySelectorAll('button')) b.setAttribute('aria-checked', String(b.dataset.range === state.range));
+  for (const b of $('filter').querySelectorAll('button')) b.setAttribute('aria-checked', String(b.dataset.filter === state.filter));
+  if (!d) return;
+  const countries = (d.countries || []).length;
+  const what = !d.pihole ? 'names Unbound looked up' : state.filter === 'blocked' ? 'blocked names' : state.filter === 'allowed' ? 'allowed names' : 'names';
+  $('summary').textContent = d.domains
+    ? `${full.format(d.located)} of ${full.format(d.domains)} ${what} placed · ${full.format(d.locations.length)} places · ${full.format(countries)} ${countries === 1 ? 'country' : 'countries'} · ${RANGE_TEXT[state.range]}`
+    : `No requests in ${RANGE_TEXT[state.range]}.`;
+  if (!d.geoReady) $('summary').textContent = 'Downloading the location database…';
+
+  // Device filter.
+  const sel = $('device');
+  sel.hidden = !d.pihole;
+  const keep = state.client;
+  sel.replaceChildren(new Option('All devices', ''));
+  for (const dv of d.devices || []) sel.append(new Option(dv.name || dv.ip, dv.ip));
+  sel.value = keep;
+
+  // Top places.
+  const ol = $('places');
+  ol.replaceChildren();
+  for (const p of places.slice(0, 12)) {
+    const li = document.createElement('li'), b = document.createElement('button');
+    const dot = document.createElement('span'), name = document.createElement('span'), n = document.createElement('span');
+    dot.className = p.kind === 'blocked' ? 'dot blocked' : 'dot';
+    name.className = 'name'; name.textContent = placeName(p.l);
+    n.className = 'n'; n.textContent = full.format(p.l.domains);
+    b.type = 'button';
+    b.title = `${placeName(p.l)}: ${full.format(p.l.domains)} names${p.kind === 'blocked' ? ' (blocked)' : ''}`;
+    b.append(dot, name, n);
+    b.addEventListener('click', () => {
+      flyTo(p.l.lat, p.l.lon, 2.4);
+      pinned = p;
+      setTimeout(() => { if (pinned === p) { tmp.copy(p.v).project(camera); showTip(p, ((tmp.x + 1) / 2) * window.innerWidth, ((1 - tmp.y) / 2) * window.innerHeight); } }, reducedMotion.matches ? 0 : 1150);
+    });
+    li.append(b);
+    ol.append(li);
+  }
+
+  // Legend.
+  const lg = $('legend');
+  lg.replaceChildren();
+  const item = (cls, text) => { const s = document.createElement('span'), i = document.createElement('i'); i.className = cls; s.append(i, text); return s; };
+  if (d.home) lg.append(item('home', d.home.city ? `Home (${d.home.city})` : 'Home'));
+  if (places.some((p) => p.kind !== 'blocked')) lg.append(item('', 'Allowed'));
+  if (places.some((p) => p.kind === 'blocked')) lg.append(item('blocked', 'Blocked: where it would have gone'));
+  const slots = [...new Set(pulses.map((p) => p.slot).filter((s) => s >= 0))].sort((a, b) => (a || 9) - (b || 9));
+  if (slots.length) {
+    const g = document.createElement('span');
+    g.className = 'group';
+    g.textContent = 'Traffic from:';
+    lg.append(g);
+    for (const s of slots) lg.append(item(`slot-${s}`, s ? (d.devices[s - 1].name || d.devices[s - 1].ip) : 'Other devices'));
+  }
+}
+
+$('range').addEventListener('click', (e) => { const b = e.target.closest('[data-range]'); if (b) setRange(b.dataset.range); });
+$('filter').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-filter]');
+  if (!b) return;
+  state.filter = b.dataset.filter;
+  localStorage.setItem('globeFilter', state.filter);
+  load();
+});
+$('device').addEventListener('change', (e) => { state.client = e.target.value; load(); });
+$('spin').addEventListener('click', () => setSpin(!spinOn));
+$('reset').addEventListener('click', homeView);
+$('full').addEventListener('click', toggleFull);
+function toggleFull() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+}
+function setRange(r) {
+  state.range = r;
+  localStorage.setItem('range', r);
+  load();
+}
+document.addEventListener('keydown', (e) => {
+  if (e.target.closest('select, input') || e.metaKey || e.ctrlKey || e.altKey) return;
+  const i = '1234'.indexOf(e.key);
+  if (i >= 0) setRange(RANGES[i]);
+  else if (e.key === ' ' && !e.target.closest('button')) { e.preventDefault(); setSpin(!spinOn); }
+  else if (e.key === 'r' || e.key === 'R') homeView();
+  else if (e.key === 'f' || e.key === 'F') toggleFull();
+  else if (e.key === 'Escape') {
+    if (pinned) { pinned = null; hideTip(); } else if (!document.fullscreenElement) location.href = './';
+  }
+});
+
+// ------------------------------------------------------------ data
+const getJSON = (u) => fetch(u).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+let loadSeq = 0, firstLoad = true;
+async function load() {
+  const seq = ++loadSeq;
+  fillHud();
+  const q = new URLSearchParams({ range: state.range, filter: state.filter });
+  if (state.client) q.set('client', state.client);
+  const [data, world] = await Promise.all([getJSON(`api/map?${q}`), state.world ? state.world : getJSON('world.json')]);
+  if (seq !== loadSeq) return;
+  if (world && !state.world) { state.world = world; buildDots(world); }
+  if (!data) { $('summary').textContent = 'Could not load the map data.'; return; }
+  state.data = data;
+  pinned = null; hovered = null; hideTip();
+  buildData(data);
+  fillHud();
+  if (firstLoad) { firstLoad = false; homeView(); }
+  wake();
+}
+setInterval(() => { if (!document.hidden && !pinned) load(); }, 30000);
+
+// ------------------------------------------------------------ loop
+// Runs while something moves; sleeps when the globe is still (reduced
+// motion, paused, nothing to animate) until the reader touches it.
+let raf = 0;
+function wake() { if (!raf) raf = requestAnimationFrame(frame); }
+function frame(now) {
+  raf = 0;
+  markUniforms.uTime.value = now / 1000;
+  let moving = false;
+  if (fly) {
+    const t = Math.min(1, (now - fly.t0) / fly.ms), e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    const len = fly.from.length() + (fly.to.length() - fly.from.length()) * e;
+    camera.position.copy(fly.from).normalize().lerp(tmp.copy(fly.to).normalize(), e).normalize().multiplyScalar(len);
+    camera.lookAt(0, 0, 0);
+    if (t >= 1) fly = null;
+    moving = true;
+  }
+  controls.autoRotate = spinOn && now > spinPausedUntil && !fly;
+  const changed = controls.update();
+  if (!reducedMotion.matches) { stepPulses(now); moving = true; }
+  if (pinned && changed) { tmp.copy(pinned.v).project(camera); showTip(pinned, ((tmp.x + 1) / 2) * window.innerWidth, ((1 - tmp.y) / 2) * window.innerHeight); }
+  renderer.render(scene, camera);
+  const ripple = !reducedMotion.matches && state.data && state.data.home; // home's ripple keeps going
+  if (moving || controls.autoRotate || changed || ripple) raf = requestAnimationFrame(frame);
+}
+
+resize();
+fillHud();
+load();

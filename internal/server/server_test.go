@@ -1,6 +1,8 @@
 package server
 
 import (
+	"compress/gzip"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,5 +81,54 @@ func TestStaticRevalidates(t *testing.T) {
 	}
 	if body := root.Body.String(); !strings.Contains(body, `src="app.js?v=`) || strings.Contains(body, `href="app.css"`) {
 		t.Fatalf("index links not versioned: %s", body)
+	}
+}
+
+func TestStaticGzip(t *testing.T) {
+	big := strings.Repeat("const x = 1; // three.js stand-in\n", 200)
+	srv := &Server{Static: fstest.MapFS{
+		"index.html":  {Data: []byte(`<!doctype html>`)},
+		"vendor/t.js": {Data: []byte(big)},
+		"tiny.js":     {Data: []byte("1")},
+	}}
+	h := srv.Handler()
+	get := func(path, enc, inm string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		if enc != "" {
+			req.Header.Set("Accept-Encoding", enc)
+		}
+		if inm != "" {
+			req.Header.Set("If-None-Match", inm)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	z := get("/vendor/t.js", "gzip, deflate, br", "")
+	if z.Code != 200 || z.Header().Get("Content-Encoding") != "gzip" || !strings.Contains(z.Header().Get("Content-Type"), "javascript") {
+		t.Fatalf("gzip: %d enc=%q type=%q", z.Code, z.Header().Get("Content-Encoding"), z.Header().Get("Content-Type"))
+	}
+	zr, err := gzip.NewReader(z.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := io.ReadAll(zr); string(b) != big {
+		t.Fatal("gzip body does not round-trip")
+	}
+	plain := get("/vendor/t.js", "", "")
+	if plain.Header().Get("Content-Encoding") != "" || plain.Body.String() != big {
+		t.Fatal("no Accept-Encoding should get the plain file")
+	}
+	if plain.Header().Get("ETag") == z.Header().Get("ETag") {
+		t.Fatal("plain and gzip copies share an ETag")
+	}
+	if again := get("/vendor/t.js", "gzip", z.Header().Get("ETag")); again.Code != http.StatusNotModified {
+		t.Fatalf("gzip revalidate: %d", again.Code)
+	}
+	if q0 := get("/vendor/t.js", "gzip;q=0", ""); q0.Header().Get("Content-Encoding") != "" {
+		t.Fatal("gzip;q=0 should get the plain file")
+	}
+	if tiny := get("/tiny.js", "gzip", ""); tiny.Header().Get("Content-Encoding") != "" {
+		t.Fatal("tiny files are not worth compressing")
 	}
 }

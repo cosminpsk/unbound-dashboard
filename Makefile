@@ -2,7 +2,7 @@ BIN     := unbound-dashboard
 LDFLAGS := -trimpath -ldflags="-s -w"
 DEV_DB  ?= data/dev.db
 
-.PHONY: help build dev check test map install-local deploy-local logs clean
+.PHONY: help build dev check test map three install-local deploy-local logs clean
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -18,12 +18,20 @@ check: ## vet + format check + JS syntax
 	go vet ./...
 	@test -z "$$(gofmt -l .)" || (gofmt -l .; exit 1)
 	node --check web/static/app.js
+	node --check web/static/mapgl.js
+	node --check web/static/board.js
+	node --input-type=module --check < web/static/globe.js
+	node --input-type=module --check < web/static/mapthree.js
 
 test: ## unit tests
 	go test ./...
 
 map: ## regenerate web/static/world.json from the Natural Earth countries file
 	node tools/worldmap/gen.mjs
+
+three: ## rebuild web/static/vendor/three.min.js from the pinned three.js (needs npm)
+	cd tools/three && npm install --no-audit --no-fund --silent
+	cd tools/three && npx esbuild entry.js --bundle --format=esm --minify --legal-comments=eof --outfile=../../web/static/vendor/three.min.js
 
 install-local: build ## first-time install on THIS machine: user, systemd unit, tailscale serve
 	rm -rf /tmp/$(BIN)-install && mkdir -p /tmp/$(BIN)-install

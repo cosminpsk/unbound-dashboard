@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "description": "Builds web/static/vendor/three.min.js (make three). Not needed to build or run the dashboard.",
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "three": "0.187.0"
+  }
+}

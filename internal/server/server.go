@@ -3,6 +3,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,8 +11,10 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/netip"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	files := http.FileServerFS(s.Static)
 	etags := contentETags(s.Static)
 	index := versionedIndex(s.Static, etags)
+	gz := gzipFiles(s.Static)
 	mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if index != nil && (r.URL.Path == "/" || r.URL.Path == "/index.html") {
 			w.Header().Set("Cache-Control", "no-cache")
@@ -73,6 +77,18 @@ func (s *Server) Handler() http.Handler {
 		p := strings.TrimPrefix(r.URL.Path, "/")
 		if p == "" {
 			p = "index.html"
+		}
+		w.Header().Add("Vary", "Accept-Encoding")
+		if z, ok := gz[p]; ok && acceptsGzip(r) {
+			// The compressed copy has its own validator, so a cache never
+			// mixes it up with the plain one.
+			w.Header().Set("ETag", strings.TrimSuffix(etags[p], `"`)+`-gz"`)
+			w.Header().Set("Content-Encoding", "gzip")
+			if ct := mime.TypeByExtension(path.Ext(p)); ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			http.ServeContent(w, r, p, time.Time{}, bytes.NewReader(z))
+			return
 		}
 		if tag, ok := etags[p]; ok {
 			w.Header().Set("ETag", tag)
@@ -91,13 +107,52 @@ func versionedIndex(fsys fs.FS, etags map[string]string) []byte {
 		return nil
 	}
 	html := string(b)
-	for _, f := range []string{"mapgl.js", "app.js", "app.css", "board.js", "board.css"} {
+	for _, f := range []string{"mapgl.js", "mapthree.js", "app.js", "app.css", "board.js", "board.css"} {
 		if tag, ok := etags[f]; ok {
 			v := strings.Trim(tag, `"`)[:8]
 			html = strings.ReplaceAll(html, `"`+f+`"`, `"`+f+`?v=`+v+`"`)
 		}
 	}
 	return []byte(html)
+}
+
+// gzipFiles compresses the embedded text files once (three.js is ~570 KB
+// as is, ~140 KB compressed), keeping only those that shrink.
+func gzipFiles(fsys fs.FS) map[string][]byte {
+	out := map[string][]byte{}
+	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		switch path.Ext(p) {
+		case ".js", ".css", ".html", ".json", ".svg":
+		default:
+			return nil
+		}
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil || len(b) < 1024 {
+			return nil
+		}
+		var buf bytes.Buffer
+		zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		zw.Write(b)
+		zw.Close()
+		if buf.Len() < len(b)*9/10 {
+			out[p] = buf.Bytes()
+		}
+		return nil
+	})
+	return out
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		name, q, _ := strings.Cut(strings.TrimSpace(part), ";")
+		if strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			return strings.ReplaceAll(strings.TrimSpace(q), " ", "") != "q=0"
+		}
+	}
+	return false
 }
 
 // contentETags hashes every embedded file once. (Embedded files have no

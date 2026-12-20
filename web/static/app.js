@@ -519,8 +519,14 @@ function mapChart(fig, world, data) {
     toast);
   fig.append(wrap);
   let mgl = null;
-  if (typeof createMapGL === 'function' && mapGLLosses < 3) {
-    try { mgl = createMapGL(glCanvas, landMask(world)); } catch (e) { console.warn('map: WebGL failed, using the 2D map', e); }
+  // three.js first (mapthree.js), then the raw WebGL renderer (mapgl.js);
+  // both draw the same picture. localStorage.mapGL = 'raw' skips three.js.
+  if (mapGLLosses < 3) {
+    for (const make of [window.createMapThree, typeof createMapGL === 'function' ? createMapGL : null]) {
+      if (typeof make !== 'function') continue;
+      try { mgl = make(glCanvas, landMask(world)); } catch (e) { console.warn('map: WebGL renderer failed', e); }
+      if (mgl) break;
+    }
   }
   let board = null, pulseLayer = null;
   if (mgl) {

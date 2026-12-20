@@ -3,3 +3,5 @@
 *.db
 *.db-*
 .DS_Store
+/tools/three/node_modules/
+/tools/three/package-lock.json

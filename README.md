@@ -96,3 +96,7 @@ make logs
 Before the first `install-local`, create `svc:unbound` in the Tailscale admin console (endpoint `tcp:443`, tag `tag:home-server`, an auto-approver for that tag and an access rule on port 443).
 
 **Who can see it:** the dashboard has no login of its own; the Tailscale access rule is the only gate, and the request log shows every device's lookups. Grant `svc:unbound` to `autogroup:owner` and/or `autogroup:admin` (or named users) rather than `autogroup:member`, and make sure no broader allow-all rule covers it too. DNS itself (port 53 on the Pi) is a separate rule and is unaffected. If the Pi advertises the service before it exists, it stays unapproved until it re-advertises: `sudo tailscale serve drain svc:unbound && sudo tailscale serve advertise svc:unbound`.
+
+## License
+
+[MIT](LICENSE). The country outlines come from Natural Earth (public domain).

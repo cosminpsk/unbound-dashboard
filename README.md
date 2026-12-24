@@ -99,4 +99,4 @@ Before the first `install-local`, create `svc:unbound` in the Tailscale admin co
 
 ## License
 
-[MIT](LICENSE). The country outlines come from Natural Earth (public domain).
+[MIT](LICENSE). The bundled three.js is also MIT ([its licence](licenses/three.txt)), and the country outlines come from Natural Earth (public domain).
